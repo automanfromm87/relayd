@@ -1,0 +1,88 @@
+# Local config for scripts/smoke.sh: TLS on both legs, certificates and
+# the device-token issuer key from scripts/gen-certs.sh. Two targets:
+#   echo  a native target (the SDK echo server on :9001);
+#   web   an HTTP target (echo -mode http-server on :9002), reached by
+#         configuration only.
+# Services may also register themselves (echo -mode register): identity
+# echo-client may serve names matching local-*, with no target entry.
+# HTTP clients use the HTTP edge on :8443 with a bearer token.
+#
+# Users' own services (docs/routing.md#user-owned-services): a device
+# signs in with a short-lived token the platform signed (locally: echo
+# -mode token, with the host-only certs/issuer.key) and registers local-*
+# names in its owner's namespace. The platform, identity echo-client,
+# acts for users (delegation) and must name the device. Devices present
+# no client certificate, so certificates are verified when given but not
+# required; the platform presents one.
+listen_addr: 127.0.0.1:9000
+admin:
+  addr: 127.0.0.1:9090
+
+auth:
+  tokens:
+  - subject: echo-client
+    sha256: "4c5dc9b7708905f77f5e5d16316b5dfb425e68cb326dcd55a860e90a7707031e" # test-token
+  issuers:
+  - issuer: https://platform.local
+    audience: relayd
+    keys_file: certs/issuer.jwks.json # public keys only
+    subject_prefix: "user:"
+    max_lifetime_seconds: 3600
+
+targets:
+  echo:
+    addrs: [127.0.0.1:9001]
+    server_name: echo
+    token_env: RELAYD_ECHO_TARGET_TOKEN
+  web:
+    url: https://127.0.0.1:9002
+    server_name: echo
+    token_env: RELAYD_ECHO_TARGET_TOKEN
+    headers: [X-Echo-Caller]
+    methods:
+      echo: POST /echo
+      stream: POST /stream
+
+http:
+  listen_addr: 127.0.0.1:8443
+  require_client_cert: false # HTTP clients authenticate with the token
+  routes:
+  - {match: POST /echo, target: web, method: echo}
+  - {match: POST /stream, target: web, method: stream}
+  - {match: POST /native/echo, target: echo, method: echo}
+  - {match: POST /local/echo, target: local-echo, method: echo}
+
+registration:
+- {subjects: [echo-client], targets: ["local-*"]}
+- {subjects: ["user:*"], targets: ["local-*"]} # devices, in their owner's namespace
+
+delegation:
+- {subjects: [echo-client], users: ["user:*"]}
+
+allow_targets: [echo, web, "local-*"]
+acl:
+- subjects: [echo-client]
+  targets: [echo, web, "local-*"]
+  methods: [echo, stream]
+
+timeouts:
+  shutdown_grace_seconds: 10
+
+tls:
+  enabled: true
+  cert_file: certs/relayd.crt
+  key_file: certs/relayd.key
+  client_ca_file: certs/ca.crt
+  require_client_cert: false # devices sign in with a token alone
+  min_version: "1.2"
+
+egress_tls:
+  enabled: true
+  cert_file: certs/relayd-client.crt
+  key_file: certs/relayd-client.key
+  ca_file: certs/ca.crt
+  min_version: "1.2"
+
+log:
+  level: info
+  format: text

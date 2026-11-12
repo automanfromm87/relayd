@@ -1,0 +1,86 @@
+# Config for the Compose stack (docker-compose.yml): mTLS on both legs,
+# certificates mounted from certs/ (scripts/gen-certs.sh). Targets:
+#   echo  the native echo target (relayd protocol, :9001);
+#   web   the HTTP echo target (echo -mode http-server, :9002), reached
+#         by configuration only.
+# Services may also register themselves (echo -mode register): identity
+# echo-client may serve names matching local-*, with no target entry.
+# Native clients use :9000; HTTP clients use the HTTP edge on :8443.
+listen_addr: ":9000"
+admin:
+  addr: ":9090"
+
+auth:
+  tokens:
+  - subject: echo-client
+    sha256: "4c5dc9b7708905f77f5e5d16316b5dfb425e68cb326dcd55a860e90a7707031e" # test-token
+
+targets:
+  echo:
+    addrs: [echo:9001]
+    server_name: echo
+    token_env: RELAYD_ECHO_TARGET_TOKEN
+    max_conns: 4
+  web:
+    url: https://echo-http:9002
+    server_name: echo
+    token_env: RELAYD_ECHO_TARGET_TOKEN
+    headers: [X-Echo-Caller]
+    methods:
+      echo: POST /echo
+      stream: POST /stream
+
+http:
+  listen_addr: ":8443"
+  require_client_cert: false # HTTP clients authenticate with the token
+  routes:
+  - {match: POST /echo, target: web, method: echo}
+  - {match: POST /stream, target: web, method: stream}
+  - {match: POST /native/echo, target: echo, method: echo}
+  - {match: POST /local/echo, target: local-echo, method: echo}
+
+registration:
+- {subjects: [echo-client], targets: ["local-*"]}
+
+allow_targets: [echo, web, "local-*"]
+acl:
+- subjects: [echo-client]
+  targets: [echo, web, "local-*"]
+  methods: [echo, stream]
+
+limits:
+  max_connections: 10000
+  max_streams_per_session: 100
+  max_payload_bytes: 16777216
+  stream_window_bytes: 1048576
+  max_buffered_bytes: 1073741824
+  stream_opens_per_second: 100
+  stream_opens_burst: 200
+  messages_per_second: 20000
+  messages_burst: 40000
+
+timeouts:
+  keepalive_interval_seconds: 30
+  keepalive_timeout_seconds: 15
+  idle_seconds: 300
+  shutdown_grace_seconds: 30
+  shutdown_delay_seconds: 0
+
+tls:
+  enabled: true
+  cert_file: /etc/relayd/certs/relayd.crt
+  key_file: /etc/relayd/certs/relayd.key
+  client_ca_file: /etc/relayd/certs/ca.crt
+  require_client_cert: true
+  min_version: "1.2"
+
+egress_tls:
+  enabled: true
+  cert_file: /etc/relayd/certs/relayd-client.crt
+  key_file: /etc/relayd/certs/relayd-client.key
+  ca_file: /etc/relayd/certs/ca.crt
+  min_version: "1.2"
+
+log:
+  level: info
+  format: json

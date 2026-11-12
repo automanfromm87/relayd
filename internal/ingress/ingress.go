@@ -1,0 +1,324 @@
+// Package ingress is L6: accepting connections, enforcing connection
+// limits, handshaking, and running one Session per connection. It owns
+// no routing or forwarding decisions; those live in the session Handler.
+//
+// A connection that registers target names in its HELLO is a service's
+// connection: the Registry authorizes it during the handshake and then
+// opens streams on it. It carries no client streams, and no idle timeout
+// applies: waiting for calls is its normal state.
+//
+// Shutdown is graceful: when the serve context ends the listener
+// closes, every session receives GOAWAY, in-flight streams get up to
+// ShutdownGrace to finish, and streams still open after that are reset
+// with a retryable shutting_down error before connections close.
+package ingress
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"log/slog"
+	"net"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"relayd/internal/auth"
+	"relayd/internal/handshake"
+	"relayd/internal/logging"
+	"relayd/internal/metrics"
+	"relayd/internal/protocol"
+	"relayd/internal/session"
+	"relayd/internal/transport"
+)
+
+// Registry admits the connections of services that register target
+// names (docs/routing.md#registration).
+type Registry interface {
+	// Authorize decides, during the handshake, whether id may serve
+	// names. A protocol.ErrorInfo error is sent as is, any other error
+	// as forbidden.
+	Authorize(id auth.Identity, names []string) error
+	// Register makes sess serve names until release is called.
+	Register(sess *session.Session, names []string) (release func())
+}
+
+// Options configure the ingress server.
+type Options struct {
+	Authenticator auth.Authenticator
+	// Handler serves the streams clients open.
+	Handler session.Handler
+	// Registry receives the connections that register target names; nil
+	// refuses every registration.
+	Registry         Registry
+	HandshakeTimeout time.Duration
+	// Settings are announced to clients in HELLO_ACK.
+	Settings protocol.Settings
+	// Session is the template for client sessions.
+	Session session.Config
+	// MaxConns and MaxConnsPerIP bound concurrent connections; zero is
+	// unlimited. Excess connections are closed before any TLS work.
+	MaxConns      int
+	MaxConnsPerIP int
+	ShutdownGrace time.Duration
+	// Server names the server software in HELLO_ACK.
+	Server  string
+	Metrics *metrics.Relay
+	Logger  *slog.Logger
+}
+
+// Server accepts connections and runs one session per connection.
+type Server struct {
+	opts     Options
+	draining atomic.Bool
+	conns    sync.WaitGroup
+	warn     *logging.Sampler
+
+	mu       sync.Mutex
+	sessions map[*session.Session]struct{}
+	perIP    map[string]int
+	active   int
+}
+
+// New creates an ingress Server.
+func New(opts Options) *Server {
+	if opts.Logger == nil {
+		opts.Logger = slog.Default()
+	}
+	if opts.Metrics == nil {
+		opts.Metrics = metrics.NewRelay("", nil)
+	}
+	if opts.ShutdownGrace <= 0 {
+		opts.ShutdownGrace = 30 * time.Second
+	}
+	suppressed := opts.Metrics.LogsSuppressed.With("ingress")
+	return &Server{opts: opts, sessions: map[*session.Session]struct{}{}, perIP: map[string]int{}, warn: logging.NewSampler(20, time.Second, suppressed.Inc)}
+}
+
+// Draining reports whether shutdown has started.
+func (s *Server) Draining() bool { return s.draining.Load() }
+
+// ActiveConns returns the number of admitted connections.
+func (s *Server) ActiveConns() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.active
+}
+
+// Serve accepts until ctx ends, then drains and returns once every
+// connection goroutine has exited. Accept errors other than a closed
+// listener (EMFILE, ECONNABORTED, ...) are retried with backoff: running
+// out of file descriptors sheds load, it never stops the server.
+func (s *Server) Serve(ctx context.Context, ln transport.Listener) error {
+	errc := make(chan error, 1)
+	go func() { errc <- s.acceptLoop(ln) }()
+	var err error
+	select {
+	case err = <-errc:
+	case <-ctx.Done():
+		s.draining.Store(true)
+		_ = ln.Close()
+		<-errc
+	}
+	s.draining.Store(true)
+	s.drainAll()
+	s.conns.Wait()
+	return err
+}
+
+func (s *Server) acceptLoop(ln transport.Listener) error {
+	var backoff time.Duration
+	for {
+		conn, err := ln.Accept()
+		if err != nil {
+			if errors.Is(err, net.ErrClosed) {
+				return nil
+			}
+			s.opts.Metrics.AcceptErrors.With().Inc()
+			backoff = min(max(2*backoff, 5*time.Millisecond), time.Second)
+			s.logWarn("accept failed; retrying", "err", err, "backoff", backoff.String())
+			time.Sleep(backoff)
+			continue
+		}
+		backoff = 0
+		ip := hostOf(conn.RemoteAddr())
+		if reason := s.admit(ip); reason != "" {
+			s.opts.Metrics.ConnectionsTotal.With(reason).Inc()
+			s.logWarn("connection rejected", "remote", conn.RemoteAddr().String(), "reason", reason)
+			_ = conn.Close()
+			continue
+		}
+		s.opts.Metrics.ConnectionsTotal.With("accepted").Inc()
+		s.conns.Add(1)
+		go s.handleConn(conn, ip)
+	}
+}
+
+func hostOf(a net.Addr) string {
+	if a == nil {
+		return ""
+	}
+	if host, _, err := net.SplitHostPort(a.String()); err == nil {
+		return host
+	}
+	return a.String()
+}
+
+func (s *Server) admit(ip string) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.opts.MaxConns > 0 && s.active >= s.opts.MaxConns {
+		return "rejected_limit"
+	}
+	if s.opts.MaxConnsPerIP > 0 && s.perIP[ip] >= s.opts.MaxConnsPerIP {
+		return "rejected_ip_limit"
+	}
+	s.active++
+	s.perIP[ip]++
+	s.opts.Metrics.ConnectionsActive.With().Inc()
+	return ""
+}
+
+func (s *Server) release(ip string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.active--
+	if s.perIP[ip]--; s.perIP[ip] <= 0 {
+		delete(s.perIP, ip)
+	}
+	s.opts.Metrics.ConnectionsActive.With().Dec()
+}
+
+func newSessionID() string {
+	var b [8]byte
+	_, _ = rand.Read(b[:])
+	return hex.EncodeToString(b[:])
+}
+
+func (s *Server) handleConn(conn transport.Conn, ip string) {
+	defer s.conns.Done()
+	defer s.release(ip)
+	defer func() { _ = conn.Close() }()
+	sid := newSessionID()
+	var authorizeServe func(auth.Identity, []string) error
+	if s.opts.Registry != nil {
+		authorizeServe = s.opts.Registry.Authorize
+	}
+	res, err := handshake.Server(context.Background(), conn, handshake.ServerOptions{
+		Authenticator: s.opts.Authenticator,
+		Timeout:       s.opts.HandshakeTimeout,
+		Settings:      s.opts.Settings,
+		Server:        s.opts.Server,
+		SessionID:     sid,
+		Serve:         authorizeServe,
+	})
+	if err != nil {
+		reason := handshake.ReasonProtocol
+		var he *handshake.Error
+		if errors.As(err, &he) {
+			reason = he.Reason
+		}
+		s.opts.Metrics.HandshakeFailures.With(reason).Inc()
+		s.logWarn("handshake failed", "remote", conn.RemoteAddr().String(), "reason", reason, "err", err)
+		return
+	}
+	cfg := s.opts.Session
+	cfg.PeerMaxStreams = res.Peer.MaxStreams
+	cfg.PeerWindow = res.Peer.StreamWindowBytes
+	cfg.ID = sid
+	handler := s.opts.Handler
+	service := len(res.Serve) > 0
+	if service {
+		// Only the relay opens streams on a service's connection (an OPEN
+		// from the service is refused), so the two sides never pick the
+		// same stream ID. It waits for calls: keepalive, not idleness,
+		// decides that it is gone.
+		handler = nil
+		cfg.IdleTimeout = 0
+	}
+	sess := session.New(conn, handler, cfg)
+	sess.SetIdentity(res.Identity)
+	s.mu.Lock()
+	if s.draining.Load() {
+		s.mu.Unlock()
+		// No streams yet: Drain delivers GOAWAY and closes right away.
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		sess.Drain(ctx, protocol.NewErrorInfo(protocol.CodeShuttingDown, "server is shutting down"))
+		cancel()
+		return
+	}
+	s.sessions[sess] = struct{}{}
+	s.mu.Unlock()
+	start := time.Now()
+	log := s.opts.Logger.With("session", sid, "remote", conn.RemoteAddr().String(), "subject", res.Identity.Subject)
+	args := []any{"auth", res.Identity.Source, "agent", res.Agent}
+	if d := res.Identity.Device; d != "" {
+		args = append(args, "device", d)
+	}
+	release := func() {}
+	if service {
+		args = append(args, "serve", res.Serve)
+		release = s.opts.Registry.Register(sess, res.Serve)
+		defer release()
+	}
+	log.Info("session started", args...)
+	if exp := res.Identity.Expires; !exp.IsZero() {
+		// A session lives no longer than its credential: a short-lived
+		// token really bounds what a stolen one allows. The connection
+		// gets no new streams, and its open ones get the shutdown grace.
+		timer := time.AfterFunc(time.Until(exp), func() {
+			log.Info("credential expired; draining the session", "expired_at", exp.UTC().Format(time.RFC3339))
+			release()
+			ctx, cancel := context.WithTimeout(context.Background(), s.opts.ShutdownGrace)
+			defer cancel()
+			sess.Drain(ctx, protocol.NewErrorInfo(protocol.CodeCredentialExpired, "credential expired"))
+		})
+		defer timer.Stop()
+	}
+	runErr := sess.Run(context.Background())
+	sess.Wait()
+	s.mu.Lock()
+	delete(s.sessions, sess)
+	s.mu.Unlock()
+	reason := ""
+	if e := sess.Err(); e != nil {
+		reason = e.Error()
+	}
+	if runErr != nil {
+		reason = runErr.Error()
+	}
+	log.Info("session ended", "duration_ms", time.Since(start).Milliseconds(), "reason", reason)
+}
+
+func (s *Server) drainAll() {
+	s.mu.Lock()
+	sessions := make([]*session.Session, 0, len(s.sessions))
+	for sess := range s.sessions {
+		sessions = append(sessions, sess)
+	}
+	s.mu.Unlock()
+	if len(sessions) > 0 {
+		s.opts.Logger.Info("draining sessions", "sessions", len(sessions), "grace", s.opts.ShutdownGrace.String())
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), s.opts.ShutdownGrace)
+	defer cancel()
+	var wg sync.WaitGroup
+	for _, sess := range sessions {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			sess.Drain(ctx, protocol.NewErrorInfo(protocol.CodeShuttingDown, "server is shutting down"))
+		}()
+	}
+	wg.Wait()
+}
+
+func (s *Server) logWarn(msg string, args ...any) {
+	if ok, dropped := s.warn.Allow(time.Now()); ok {
+		if dropped > 0 {
+			args = append(args, "suppressed", dropped)
+		}
+		s.opts.Logger.Warn(msg, args...)
+	}
+}

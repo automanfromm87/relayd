@@ -1,0 +1,15 @@
+# Local development certificates (see scripts/gen-certs.sh). The CA
+# private key must never be committed or mounted into a container; the
+# whole directory is ignored so no issued file can leak into version
+# control by accident.
+certs/
+# Locally built binaries and test artifacts.
+/bin/
+/relayd
+/echo
+*.test
+*.out
+*.log
+.DS_Store
+# Go fuzzing crash corpus is kept under testdata/ and should be
+# committed when it reproduces a bug; the cache is not.

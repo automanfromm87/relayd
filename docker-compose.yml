@@ -1,0 +1,58 @@
+# Compose Spec subset only, on purpose: no `version`, no profiles, no
+# `depends_on: condition: service_healthy` and no healthcheck. Those are
+# where podman-compose diverges from Docker Compose. Readiness is
+# visible on relayd's admin port (http://127.0.0.1:9090/readyz).
+#
+# mTLS on both legs. Certificates are issued on the host
+# (scripts/gen-certs.sh) and mounted as individual read-only files; each
+# container gets only the public CA certificate and its own leaf. The CA
+# private key (certs/ca.key) is never mounted.
+services:
+  echo:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    command: ["/usr/local/bin/echo", "-mode", "server", "-addr", ":9001", "-token", "test-token",
+      "-tls-enabled", "-tls-cert", "/etc/relayd/certs/echo.crt", "-tls-key", "/etc/relayd/certs/echo.key",
+      "-tls-ca", "/etc/relayd/certs/ca.crt"]
+    volumes:
+      - ./certs/ca.crt:/etc/relayd/certs/ca.crt:ro
+      - ./certs/echo.crt:/etc/relayd/certs/echo.crt:ro
+      - ./certs/echo.key:/etc/relayd/certs/echo.key:ro
+
+  # An HTTP target: relayd calls its HTTP API, it does not use the SDK.
+  echo-http:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    command: ["/usr/local/bin/echo", "-mode", "http-server", "-addr", ":9002", "-token", "test-token",
+      "-tls-enabled", "-tls-cert", "/etc/relayd/certs/echo.crt", "-tls-key", "/etc/relayd/certs/echo.key",
+      "-tls-ca", "/etc/relayd/certs/ca.crt"]
+    volumes:
+      - ./certs/ca.crt:/etc/relayd/certs/ca.crt:ro
+      - ./certs/echo.crt:/etc/relayd/certs/echo.crt:ro
+      - ./certs/echo.key:/etc/relayd/certs/echo.key:ro
+
+  relayd:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    command: ["/usr/local/bin/relayd", "-config", "/etc/relayd/config.yaml"]
+    ports:
+      - "9000:9000"
+      - "8443:8443"
+      - "127.0.0.1:9090:9090"
+    environment:
+      # The credential relayd presents to the echo target (not the
+      # clients' credential). Use a secret store in production.
+      RELAYD_ECHO_TARGET_TOKEN: "test-token"
+    depends_on:
+      - echo
+      - echo-http
+    volumes:
+      - ./configs/relayd.yaml:/etc/relayd/config.yaml:ro
+      - ./certs/ca.crt:/etc/relayd/certs/ca.crt:ro
+      - ./certs/relayd.crt:/etc/relayd/certs/relayd.crt:ro
+      - ./certs/relayd.key:/etc/relayd/certs/relayd.key:ro
+      - ./certs/relayd-client.crt:/etc/relayd/certs/relayd-client.crt:ro
+      - ./certs/relayd-client.key:/etc/relayd/certs/relayd-client.key:ro

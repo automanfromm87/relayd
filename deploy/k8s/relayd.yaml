@@ -1,0 +1,202 @@
+# Example production deployment of relayd. Adapt names, image, targets
+# and secrets; it is a starting point, not a turnkey manifest.
+#
+# - Two replicas behind an L4 Service: relayd terminates TLS itself, so
+#   the load balancer must pass TCP through (no TLS termination there).
+#   Port 9000 is the native protocol, 8443 the HTTP edge.
+# - Certificates come from Secrets maintained by cert-manager (or a
+#   SPIFFE helper). relayd re-reads changed files every
+#   cert_reload_seconds; no restart is needed for rotation.
+# - Shutdown: readiness turns off, relayd waits shutdown_delay_seconds
+#   so endpoints are removed, then sends GOAWAY and drains for up to
+#   shutdown_grace_seconds; handlers stuck past that are released by
+#   force-closing upstream connections. terminationGracePeriodSeconds
+#   must exceed delay + grace + 15s (the bounded worst case).
+# - Client tokens are SHA-256 hashes in a Secret-backed tokens file;
+#   rotate by editing the Secret and sending SIGHUP (or restart).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: relayd-config
+data:
+  config.yaml: |
+    listen_addr: ":9000"
+    admin: {addr: ":9090"}
+    auth: {tokens_file: /etc/relayd/auth/tokens.yaml}
+
+    targets:
+      # A native target: speaks the relayd protocol (an SDK service).
+      llm:
+        addrs: [llm-gateway.ai.svc:9001]
+        server_name: llm-gateway.ai.svc
+        token_file: /etc/relayd/upstream/llm-token
+        max_conns: 8
+      # An HTTP target: an OpenAI-compatible gateway, called over its own
+      # HTTP API; it needs no change (docs/edges.md).
+      openai:
+        url: https://openai-gateway.ai.svc:8443
+        token_file: /etc/relayd/upstream/openai-token
+        headers: [OpenAI-Beta, "x-ratelimit-*"]
+        methods:
+          chat.completions: POST /v1/chat/completions
+          embeddings: POST /v1/embeddings
+
+    # The HTTP edge: OpenAI-compatible clients change only base_url
+    # (https://relayd.ai.svc:8443/v1) and their API key (a relayd token).
+    http:
+      listen_addr: ":8443"
+      require_client_cert: false # token clients; true to require mTLS here too
+      routes:
+      - {match: POST /v1/chat/completions, target: openai, method: chat.completions}
+      - {match: POST /v1/embeddings, target: openai, method: embeddings}
+
+    allow_targets: [llm, openai]
+    acl:
+    - subjects: ["spiffe://corp.example/ns/agents/sa/*"] # mTLS agents
+      targets: [llm, openai]
+      methods: ["chat.*", "tools/*", embeddings]
+    - subjects: ["agent-*"] # token subjects from the tokens file
+      targets: [openai]
+      methods: [chat.completions, embeddings]
+
+    limits:
+      max_connections: 5000
+      max_streams_per_session: 100
+      max_payload_bytes: 4194304
+      stream_window_bytes: 1048576
+      max_buffered_bytes: 268435456
+      stream_opens_per_second: 200
+      stream_opens_burst: 400
+      messages_per_second: 20000
+      messages_burst: 40000
+
+    timeouts:
+      keepalive_interval_seconds: 30
+      keepalive_timeout_seconds: 15
+      idle_seconds: 300
+      shutdown_delay_seconds: 5
+      shutdown_grace_seconds: 30
+      cert_reload_seconds: 60
+
+    tracing: {enabled: false, endpoint: "http://otel-collector.observability.svc:4318", sample_ratio: 0.1}
+
+    tls:
+      enabled: true
+      cert_file: /etc/relayd/tls/server/tls.crt
+      key_file: /etc/relayd/tls/server/tls.key
+      client_ca_file: /etc/relayd/tls/server/ca.crt
+      require_client_cert: true
+      min_version: "1.3"
+
+    egress_tls:
+      enabled: true
+      cert_file: /etc/relayd/tls/client/tls.crt
+      key_file: /etc/relayd/tls/client/tls.key
+      ca_file: /etc/relayd/tls/client/ca.crt
+      min_version: "1.3"
+
+    log: {level: info, format: json}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: relayd
+  labels: {app: relayd}
+spec:
+  replicas: 2
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: {maxUnavailable: 0, maxSurge: 1}
+  selector:
+    matchLabels: {app: relayd}
+  template:
+    metadata:
+      labels: {app: relayd}
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9090"
+        prometheus.io/path: /metrics
+    spec:
+      terminationGracePeriodSeconds: 60
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        seccompProfile: {type: RuntimeDefault}
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels: {app: relayd}
+      containers:
+        - name: relayd
+          image: registry.example.com/relayd:VERSION
+          command: ["/usr/local/bin/relayd", "-config", "/etc/relayd/config.yaml"]
+          ports:
+            - {name: relay, containerPort: 9000}
+            - {name: http, containerPort: 8443}
+            - {name: admin, containerPort: 9090}
+          env:
+            # Soft limit for the Go GC, ~80% of limits.memory: the cgroup
+            # also charges kernel socket buffers (thousands of TCP
+            # connections), so the GC must react before the OOM line, not
+            # at it. Budget (docs/operations.md, Capacity): ~75 KiB per
+            # connection x max_connections (5000: ~370 MiB) +
+            # max_buffered_bytes (256 MiB) + forwarded streams must stay
+            # well below it. Change all of them together with
+            # limits.memory; for more connections, add replicas.
+            - name: GOMEMLIMIT
+              value: "800MiB"
+          readinessProbe:
+            httpGet: {path: /readyz, port: admin}
+            periodSeconds: 2
+            failureThreshold: 1
+          livenessProbe:
+            httpGet: {path: /healthz, port: admin}
+            periodSeconds: 10
+            failureThreshold: 3
+          resources:
+            requests: {cpu: 500m, memory: 512Mi}
+            limits: {memory: 1Gi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          volumeMounts:
+            - {name: config, mountPath: /etc/relayd/config.yaml, subPath: config.yaml, readOnly: true}
+            - {name: tls-server, mountPath: /etc/relayd/tls/server, readOnly: true}
+            - {name: tls-client, mountPath: /etc/relayd/tls/client, readOnly: true}
+            - {name: auth, mountPath: /etc/relayd/auth, readOnly: true}
+            - {name: upstream, mountPath: /etc/relayd/upstream, readOnly: true}
+      volumes:
+        # Note: subPath mounts do not receive ConfigMap updates; restart
+        # (or mount the directory) to change non-reloadable settings.
+        - name: config
+          configMap: {name: relayd-config}
+        - name: tls-server
+          secret: {secretName: relayd-server-tls}   # tls.crt, tls.key, ca.crt (client CA)
+        - name: tls-client
+          secret: {secretName: relayd-client-tls}   # tls.crt, tls.key, ca.crt (target CA)
+        - name: auth
+          secret: {secretName: relayd-client-tokens} # tokens.yaml: [{subject: .., sha256: ..}]
+        - name: upstream
+          secret: {secretName: relayd-upstream-tokens} # llm-token, openai-token
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: relayd
+spec:
+  selector: {app: relayd}
+  ports:
+    - {name: relay, port: 9000, targetPort: relay}
+    - {name: http, port: 8443, targetPort: http}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: relayd
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels: {app: relayd}

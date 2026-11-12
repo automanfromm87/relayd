@@ -1,0 +1,15 @@
+.git
+.github
+.DS_Store
+*.log
+/bin
+/relayd
+/echo
+/tmp
+deploy/
+# Certificates are issued on the host and mounted at run time. They
+# must never enter the build context or the image, above all the CA
+# private key. Configs are mounted too.
+certs/
+configs/
+scripts/

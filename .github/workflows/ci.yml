@@ -1,0 +1,35 @@
+# Template CI pipeline. Pin actions and tool versions to vetted
+# releases (ideally by commit SHA) before relying on it.
+name: ci
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: format and vet
+        run: make fmt-check vet
+      - name: unit, integration and regression tests (race detector)
+        run: go test -race -count=1 ./...
+      - name: fuzz the wire decoder
+        run: make fuzz
+      - name: staticcheck
+        run: make lint
+      - name: govulncheck
+        run: make vuln
+      - name: host smoke test (real binaries, mTLS both legs)
+        run: ./scripts/gen-certs.sh 1 && ./scripts/smoke.sh 3s
+  image:
+    runs-on: ubuntu-latest
+    needs: test
+    steps:
+      - uses: actions/checkout@v4
+      - name: build image
+        run: docker build --build-arg VERSION=${{ github.sha }} -t relayd:ci .
