@@ -40,8 +40,13 @@ func tcpPair(t *testing.T) (net.Conn, net.Conn) {
 func pair(t *testing.T, h Handler, scfg, ccfg Config) (*Session, *Session) {
 	t.Helper()
 	cc, sc := tcpPair(t)
+	// As the handshake does, each side gets the other's receive window:
+	// a side that assumed the default instead would overrun a smaller one.
 	if scfg.RecvWindow > 0 && ccfg.PeerWindow == 0 {
 		ccfg.PeerWindow = scfg.RecvWindow
+	}
+	if ccfg.RecvWindow > 0 && scfg.PeerWindow == 0 {
+		scfg.PeerWindow = ccfg.RecvWindow
 	}
 	if scfg.MaxStreams > 0 && ccfg.PeerMaxStreams == 0 {
 		ccfg.PeerMaxStreams = scfg.MaxStreams
