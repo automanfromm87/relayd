@@ -32,6 +32,7 @@ type Relay struct {
 	HTTPUpstream            *CounterVec   // target, code: HTTP targets' response status
 	HTTPConnections         *GaugeVec     // no labels
 	HTTPConnectionsRejected *CounterVec   // no labels
+	SessionsEvicted         *CounterVec   // reason: credential_expired, credential_revoked, wrong_relay
 }
 
 // NewRelay registers the relay metrics.
@@ -66,6 +67,10 @@ func NewRelay(version string, buffered func() int64) *Relay {
 		HTTPUpstream:            r.Counter("relayd_http_upstream_responses_total", "Responses from HTTP targets, by status code.", "target", "code"),
 		HTTPConnections:         r.Gauge("relayd_http_connections_active", "Connections open on the HTTP edge."),
 		HTTPConnectionsRejected: r.Counter("relayd_http_connections_rejected_total", "HTTP edge connections closed at accept: the connection limit was reached."),
+		SessionsEvicted:         r.Counter("relayd_sessions_evicted_total", "Sessions relayd ended before the client did, by reason.", "reason"),
+	}
+	for _, reason := range []string{"credential_expired", "credential_revoked", "wrong_relay"} {
+		m.SessionsEvicted.With(reason).Add(0)
 	}
 	m.BuildInfo.With(version, runtime.Version()).Set(1)
 	if buffered != nil {

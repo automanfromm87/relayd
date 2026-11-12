@@ -23,6 +23,7 @@ import (
 
 	"relayd/internal/admin"
 	"relayd/internal/auth"
+	"relayd/internal/cluster"
 	"relayd/internal/config"
 	"relayd/internal/egress"
 	"relayd/internal/httpedge"
@@ -45,7 +46,8 @@ type App struct {
 	logger     *slog.Logger
 	level      *slog.LevelVar
 	tokens     *auth.TokenStore
-	creds      *auth.Verifier // tokens and signed-token issuers: what both listeners authenticate with
+	creds      *auth.Verifier                     // tokens, signed-token issuers and revocations: what both listeners authenticate with
+	members    atomic.Pointer[cluster.Membership] // nil: a single relay
 	ingressTLS *config.Reloadable
 	egressTLS  *config.Reloadable
 	pool       *egress.Pool
@@ -123,6 +125,16 @@ func New(cfg *config.Config, version string, logger *slog.Logger, level *slog.Le
 		return nil, err
 	}
 	a.creds = auth.NewVerifier(a.tokens, issuers)
+	revoked, err := cfg.Revocations()
+	if err != nil {
+		return nil, err
+	}
+	a.creds.SetRevocations(revoked)
+	members, err := cfg.ClusterMembership()
+	if err != nil {
+		return nil, err
+	}
+	a.members.Store(members)
 	if cfg.TLS != nil && cfg.TLS.Enabled {
 		if a.ingressTLS, err = config.NewServerTLS(cfg.TLS); err != nil {
 			return nil, err
@@ -177,10 +189,16 @@ func New(cfg *config.Config, version string, logger *slog.Logger, level *slog.Le
 		Logger:      logger,
 		Tracer:      tracer,
 	})
+	a.relay.SetCluster(members)
 	a.ingress = ingress.New(ingress.Options{
 		Authenticator: a.creds, Handler: a.relay, Registry: registry{a}, HandshakeTimeout: t.Handshake(),
 		Settings: settings, Session: sessCfg,
 		MaxConns: cfg.Limits.Connections(), MaxConnsPerIP: cfg.Limits.ConnectionsPerIP(),
+		Quotas: ingress.Quotas{
+			PerUser: cfg.Limits.ConnectionsPerUser(), PerDevice: cfg.Limits.ConnectionsPerDevice(),
+			RegistrationsPerUser: cfg.Limits.RegistrationsPerUser(), PerSubject: cfg.Limits.ConnectionsPerSubject(),
+		},
+		Recheck: a.creds.Recheck, Place: a.place,
 		ShutdownGrace: t.ShutdownGrace(), Server: "relayd/" + version, Metrics: a.Metrics, Logger: logger,
 	})
 	if a.ingressTLS != nil {
@@ -211,6 +229,20 @@ func New(cfg *config.Config, version string, logger *slog.Logger, level *slog.Le
 		}
 	}
 	return a, nil
+}
+
+// place keeps a user's devices with the user's home relay: a device that
+// registers anywhere else is sent there (wrong_relay). Other connections
+// may use any relay.
+func (a *App) place(id auth.Identity, serve []string) error {
+	if id.Device == "" || len(serve) == 0 {
+		return nil
+	}
+	home, local := a.members.Load().Local(id.Subject)
+	if local {
+		return nil
+	}
+	return protocol.WrongRelay(home.Addr, "%q is served by relay %s", id.Subject, home.ID)
 }
 
 // registry admits services' connections (ingress.Registry): the relay
@@ -397,9 +429,13 @@ func (a *App) Run(ctx context.Context) error {
 	if a.httpLn != nil {
 		httpAddr = a.httpLn.Addr().String()
 	}
-	a.logger.Info("relayd listening", "addr", a.ln.Addr().String(), "version", a.version, "tls", a.ingressTLS != nil,
+	args := []any{"addr", a.ln.Addr().String(), "version", a.version, "tls", a.ingressTLS != nil,
 		"egress_tls", a.egressTLS != nil, "targets", names, "registration_rules", len(a.cfg.Registration),
-		"admin", a.cfg.Admin.Addr, "dev_mode", a.cfg.DevMode, "tracing", a.exporter != nil, "http", httpAddr)
+		"admin", a.cfg.Admin.Addr, "dev_mode", a.cfg.DevMode, "tracing", a.exporter != nil, "http", httpAddr}
+	if m := a.members.Load(); m != nil {
+		args = append(args, "cluster_self", m.Self().ID, "cluster_members", m.Len())
+	}
+	a.logger.Info("relayd listening", args...)
 	// Ready before the shutdown watcher starts, so an early signal can
 	// only ever turn readiness off, never be overwritten by startup.
 	a.ready.Store(true)
@@ -580,8 +616,16 @@ func (a *App) reloadConfig() {
 	var rules map[string]*egress.HTTPRules
 	var routes *httpedge.Routes
 	var issuers *auth.Issuers
+	var revoked *auth.Revocations
+	var members *cluster.Membership
 	if err == nil {
 		issuers, err = next.Issuers()
+	}
+	if err == nil {
+		revoked, err = next.Revocations()
+	}
+	if err == nil {
+		members, err = next.ClusterMembership()
 	}
 	if err == nil {
 		rules, err = a.compileTargetRules(next)
@@ -600,9 +644,16 @@ func (a *App) reloadConfig() {
 		return
 	}
 	a.creds.SetIssuers(issuers)
+	a.creds.SetRevocations(revoked)
 	policy := routing.NewPolicy(routing.RulesOf(next))
 	a.relay.SetPolicy(policy)
 	a.revokeRegistrations(policy)
+	// After the credentials, the policy and the membership: a session
+	// whose credential no longer holds ends now, and a device whose user
+	// moved to another relay is sent there.
+	a.members.Store(members)
+	a.relay.SetCluster(members)
+	ended, moved := a.ingress.Recheck()
 	for name, t := range next.Targets {
 		a.pool.SetToken(name, t.Token)
 	}
@@ -624,7 +675,8 @@ func (a *App) reloadConfig() {
 		a.logger.Warn("config reloaded, but these settings only take effect after a restart", "fields", changed)
 	}
 	a.Metrics.ConfigReloads.With("ok").Inc()
-	a.logger.Info("config reloaded", "tokens", a.tokens.Len(), "issuers", issuers.Len())
+	a.logger.Info("config reloaded", "tokens", a.tokens.Len(), "issuers", issuers.Len(), "revocations", revoked.Len(),
+		"cluster_members", members.Len(), "sessions_revoked", ended, "sessions_moved", moved)
 }
 
 // revokeRegistrations drops the registrations policy no longer allows.

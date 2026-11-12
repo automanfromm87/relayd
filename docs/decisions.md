@@ -442,8 +442,8 @@ items get prototypes only, no production code.
     holds it can use it. Lifetimes are short (relayd refuses tokens that
     outlive `max_lifetime_seconds`, an hour by default) and TLS protects
     them in transit;
-  - revoking one device before its token expires needs a deny list,
-    which is not built yet;
+  - revoking a device before its token expires takes a revocation entry
+    pushed to every relay, then a reload (see **Revocation** below);
   - relayd trusts the platform's signing keys completely: whoever holds
     them can sign any user. Keep them in a KMS or HSM where possible.
 - **Rejected:**
@@ -462,11 +462,32 @@ items get prototypes only, no production code.
     availability;
   - **fetching the JWKS over the network:** a file reloaded on SIGHUP
     keeps relayd's dependencies and failure modes as they are.
-- **Open:** a deny list or kick-out for a device before its token
-  expires; client certificates for devices; ending certificate-based
+- **Revocation** (decided after the first version shipped without it).
+  A leaked device token used to work until it expired, and sessions of a
+  leaked signing key until their tokens expired or relayd restarted:
+  - `auth.revoked` and `auth.revoked_file` (reloadable) refuse every
+    credential of a subject, the tokens of one device, or tokens issued
+    before a time (`iat`). The last answers a leaked token: the stolen
+    one stops working, and the device signs in again with a fresh one;
+  - a reload checks every live session again: one whose credential is
+    revoked, or whose static token, issuer or signing key is no longer
+    configured, gets GOAWAY `credential_revoked` and loses its open
+    streams at once. A session whose handshake ran during the reload is
+    checked once it is in place;
+  - **rejected:** a revocation API on each relay (state that a restart
+    loses, and N relays to call during an incident), and relayd polling
+    the platform for revocations (a dependency on its availability). A
+    file pushed with the key set, then SIGHUP, uses the path that
+    already exists;
+  - **rejected:** token IDs (`jti`) as the revocation key: the platform
+    would have to know which token leaked; `issued_before` needs only
+    the time of the incident.
+- **Open:** client certificates for devices; ending certificate-based
   sessions at the certificate's expiry (today only signed tokens end
-  their sessions); CRL/OCSP. Details:
-  [ingress-and-auth.md](ingress-and-auth.md#signed-tokens).
+  their sessions on their own); re-verifying live certificates against a
+  changed CA file; CRL/OCSP. Details:
+  [ingress-and-auth.md](ingress-and-auth.md#signed-tokens),
+  [ingress-and-auth.md](ingress-and-auth.md#revocation).
 
 ## D11 · Upstream connection management [implemented]
 
@@ -522,7 +543,15 @@ items get prototypes only, no production code.
   - keys contain nothing a client can choose freely (the old key included
     the method, so new method names bypassed the limit);
   - idle buckets are reclaimed;
-  - oversized messages are rejected by `max_payload_bytes` before sending.
+  - oversized messages are rejected by `max_payload_bytes` before sending;
+  - **quotas per identity**, checked after authentication: connections
+    per signed-token user (32), per device (4) and per other subject
+    (off), and names registered per user (256). Over a quota the
+    handshake fails with `connection_limit`, retryable, since a slot frees
+    when a connection closes. Before them, one user, or one leaked token,
+    could hold every connection up to `max_connections`. The per-subject
+    quota is off by default because a static token is often shared by
+    many processes ([ingress-and-auth.md](ingress-and-auth.md#quotas)).
 
 ## D13 · Observability without leaks [implemented]
 
@@ -577,7 +606,7 @@ items get prototypes only, no production code.
 
   Details: [observability.md](observability.md).
 
-## D14 · Deployment and scaling [partial]
+## D14 · Deployment and scaling [partial: home relays per user]
 
 - **Questions:**
   - With one instance, an in-memory session table is enough.
@@ -598,9 +627,53 @@ items get prototypes only, no production code.
   - several replicas behind an L4 load balancer, with GOAWAY moving the
     clients of a departing instance to the others, and registered
     services re-registering on another one.
-- **Registrations are per instance.** A service is registered on the
-  relay its connection reached. With several replicas, it must
-  register with each (`sdk.Register` once per replica address), or
-  callers on the other replicas see `target_unavailable`.
-- **Open:** clustering, shared state (registrations included),
-  consistent routing.
+- **Global registrations are per instance.** A service registering a
+  global name is registered on the relay its connection reached. With
+  several replicas, it must register with each (`sdk.Register` once per
+  replica address), or callers on the other replicas see
+  `target_unavailable`.
+- **Users' services: a home relay per user** (decided for a platform
+  with many users' devices on, say, 100 relays). A user's devices must
+  register where the platform's calls for that user arrive:
+  - **Decision:** every relay is configured with every member
+    (`cluster.members`, reloadable). A user's home is the member with
+    the highest rendezvous hash of (member ID, user), the same on every
+    relay. A device registering anywhere else is refused in its
+    handshake with `wrong_relay`, which names the home; an OPEN or a
+    listing for the user's services elsewhere is refused the same way.
+    The SDK follows: `Register` connects to the home, and a `Client`
+    opens the stream there, on its own connection to that relay, and
+    remembers the user's home;
+  - **membership changes:** a reload with new members moves only the
+    users of the members that joined or left, about 1/N. The old home
+    sends each moved device GOAWAY `wrong_relay` with the new address,
+    and `Register` registers there, new connection first; the platform's
+    next call to the old home is redirected;
+  - **why:** relayd stays the only one that computes homes, so the hash
+    or the membership can change without changing clients; there is no
+    shared state, directory or relay-to-relay traffic; rendezvous hashing
+    needs no ring or virtual nodes and costs about 1 µs per lookup with
+    100 members.
+- **Trade-offs accepted:**
+  - a user's services live on one relay: while it is down, they are
+    unavailable until it comes back (a StatefulSet restarts it under the
+    same name) or leaves the membership;
+  - a device connects twice the first time (a redirect), and every relay
+    needs an address of its own that clients can reach, in its
+    certificate;
+  - during a reload, relays may disagree on the membership for a moment;
+    a client follows at most two redirects in a row, then backs off.
+- **Rejected or deferred:**
+  - **a directory** (relays report registrations; the platform asks where
+    a device is): no hashing constraint and devices can connect
+    anywhere, but it adds a service on every call's path and state to
+    keep consistent. The next step if affinity is not enough;
+  - **relay-to-relay forwarding:** clients need no redirect logic, but
+    every call to a user away from home costs a hop and a mesh of
+    connections, and the forwarding relay must be trusted to assert the
+    caller;
+  - **hashing in the clients:** every client would need the membership,
+    and a change would reach them late.
+- **Open:** shared state (global registrations included), a directory,
+  weighted members, moving users away from a relay before it stops.
+  Details: [operations.md](operations.md#several-relays).

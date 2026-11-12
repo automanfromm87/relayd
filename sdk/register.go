@@ -13,7 +13,6 @@ import (
 	"relayd/internal/handshake"
 	"relayd/internal/protocol"
 	"relayd/internal/session"
-	"relayd/internal/transport"
 )
 
 // RegisterConfig configures a service that registers with relayd: it
@@ -64,6 +63,12 @@ var ErrNotRegistered = errors.New("relayd: the targets were not registered (rela
 //     of its lifetime, at least 10 s): the new connection, with a fresh
 //     token, registers first, then the old one drains. relayd would
 //     otherwise end the session when the token expires;
+//   - with several relays, a user's device registers with the user's home
+//     relay: any other relay refuses it with wrong_relay, naming the home,
+//     and Register connects there instead. When the membership changes,
+//     the old home sends GOAWAY naming the new one, and Register moves
+//     its registration there, new connection first. If the home cannot be
+//     reached, Register asks Addr again;
 //   - when ctx ends, Register asks relayd for no new streams (GOAWAY),
 //     gives open streams ShutdownGrace to finish, and returns nil.
 //
@@ -71,8 +76,9 @@ var ErrNotRegistered = errors.New("relayd: the targets were not registered (rela
 // token or certificate), forbidden (no registration rule allows a name
 // for this identity, a name is a configured target, or relayd revoked
 // the registration on reload), or protocol_error (an invalid name).
-// ErrNotRegistered ends it too. Every other failure, relayd unreachable
-// or a lost connection, is retried until ctx ends.
+// ErrNotRegistered ends it too. Every other failure, relayd unreachable,
+// a lost connection, or a retryable refusal (connection_limit,
+// wrong_relay), is retried until ctx ends.
 func Register(ctx context.Context, cfg RegisterConfig, h Handler) error {
 	if h == nil {
 		return errors.New("sdk: Register needs a Handler")
@@ -98,7 +104,8 @@ func Register(ctx context.Context, cfg RegisterConfig, h Handler) error {
 			MaxStreams:        cfg.MaxStreams,
 			KeepaliveSeconds:  int(cc.KeepaliveInterval / time.Second),
 		}.WithDefaults(),
-		log: cc.Logger.With("addr", cc.Addr, "targets", cfg.Targets),
+		log:  cc.Logger.With("targets", cfg.Targets),
+		addr: cc.Addr,
 	}
 	return r.run(ctx)
 }
@@ -110,6 +117,32 @@ type registrar struct {
 	budget   *session.Budget
 	settings protocol.Settings
 	log      *slog.Logger
+	// addr is the relay to register with: Addr, or the home relay another
+	// relay named. Only the run loop uses it.
+	addr string
+}
+
+// follow points the registration at the relay err names (wrong_relay),
+// and reports whether it did.
+func (r *registrar) follow(err error, redirects *int) bool {
+	relay, ok := redirect(err)
+	if !ok || *redirects >= maxRedirects {
+		return false
+	}
+	*redirects++
+	r.log.Info("relayd sent the registration to the home relay", "from", r.addr, "to", relay)
+	r.addr = relay
+	return true
+}
+
+// fallBack points the registration at Addr again after the home relay
+// could not be reached: Addr names the home anew, or serves the
+// registration if the membership changed.
+func (r *registrar) fallBack(err error) {
+	if r.addr != r.cc.Addr && errors.Is(err, ErrUnavailable) {
+		r.log.Warn("the home relay is unreachable; asking Addr again", "home", r.addr, "err", err)
+		r.addr = r.cc.Addr
+	}
 }
 
 // registration is one connection that registered the targets.
@@ -157,6 +190,7 @@ func (r *registrar) run(ctx context.Context) error {
 	defer old.Wait()
 	var backoff time.Duration
 	var cur *registration
+	redirects := 0
 	for {
 		if cur == nil {
 			reg, err := r.connect(ctx)
@@ -164,21 +198,27 @@ func (r *registrar) run(ctx context.Context) error {
 				if ctx.Err() != nil {
 					return nil
 				}
+				if r.follow(err, &redirects) {
+					continue // at once: the home relay is waiting
+				}
 				if !Retryable(err) {
-					r.log.Error("relayd refused the registration", "err", err)
+					r.log.Error("relayd refused the registration", "addr", r.addr, "err", err)
 					return err
 				}
+				r.fallBack(err)
+				redirects = 0
 				backoff = nextBackoff(backoff)
-				r.log.Warn("relayd unreachable; registering again", "err", err, "retry_in_ms", backoff.Milliseconds())
+				r.log.Warn("relayd unreachable; registering again", "addr", r.addr, "err", err, "retry_in_ms", backoff.Milliseconds())
 				if !sleep(ctx, backoff) {
 					return nil
 				}
 				continue
 			}
 			cur = reg
-			r.log.Info("registered with relayd", "session", reg.ack.SessionID, "subject", reg.ack.Subject)
+			redirects = 0
+			r.log.Info("registered with relayd", "addr", r.addr, "session", reg.ack.SessionID, "subject", reg.ack.Subject)
 		}
-		log := r.log.With("session", cur.ack.SessionID)
+		log := r.log.With("addr", r.addr, "session", cur.ack.SessionID)
 		select {
 		case <-ctx.Done():
 			cur.stopRotation()
@@ -192,6 +232,10 @@ func (r *registrar) run(ctx context.Context) error {
 				if ctx.Err() != nil {
 					continue // the next turn drains cur
 				}
+				if r.follow(err, &redirects) {
+					cur.rotateAt(0) // replace it on the home relay, at once
+					continue
+				}
 				if !Retryable(err) {
 					r.log.Error("relayd refused the registration", "err", err)
 					cur.stopRotation()
@@ -199,9 +243,12 @@ func (r *registrar) run(ctx context.Context) error {
 					return err
 				}
 				log.Warn("could not replace the registration before its token expires; retrying", "err", err)
+				r.fallBack(err)
+				redirects = 0
 				cur.rotateAt(time.Second)
 				continue
 			}
+			redirects = 0
 			log.Info("registration replaced before its token expires", "next_session", next.ack.SessionID)
 			prev := cur
 			prev.stopRotation()
@@ -213,7 +260,12 @@ func (r *registrar) run(ctx context.Context) error {
 			cur = next
 			continue
 		case <-cur.sess.PeerGoingAway():
-			log.Info("relayd is going away; registering on a new connection", "streams", cur.sess.NumStreams())
+			if info := cur.sess.PeerGoAwayInfo(); info.Code == protocol.CodeWrongRelay && info.Relay != "" {
+				log.Info("relayd moved the registration to another relay", "to", info.Relay, "streams", cur.sess.NumStreams())
+				r.addr = info.Relay
+			} else {
+				log.Info("relayd is going away; registering on a new connection", "streams", cur.sess.NumStreams())
+			}
 			prev := cur
 			prev.stopRotation()
 			old.Add(1)
@@ -249,13 +301,7 @@ func (r *registrar) run(ctx context.Context) error {
 // else wraps ErrUnavailable.
 func (r *registrar) connect(ctx context.Context) (*registration, error) {
 	cc := r.cc
-	var tc transport.Conn
-	var err error
-	if cc.TLS != nil {
-		tc, err = transport.DialTLS(ctx, cc.Addr, cc.TLS, cc.DialTimeout)
-	} else {
-		tc, err = transport.Dial(ctx, cc.Addr, cc.DialTimeout)
-	}
+	tc, err := cc.dial(ctx, r.addr)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrUnavailable, err)
 	}
@@ -272,7 +318,7 @@ func (r *registrar) connect(ctx context.Context) (*registration, error) {
 		if errors.As(err, &re) {
 			return nil, infoError(re.Info, true)
 		}
-		return nil, fmt.Errorf("%w: %s: %v", ErrUnavailable, cc.Addr, err)
+		return nil, fmt.Errorf("%w: %s: %v", ErrUnavailable, r.addr, err)
 	}
 	if !slices.Equal(ack.Serve, r.cfg.Targets) {
 		_ = tc.Close()

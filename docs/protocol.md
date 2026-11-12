@@ -237,6 +237,14 @@ Clients act on `code` and `retryable`, never on the message text. The
 relay never puts internal details (addresses, dial errors) in messages it
 sends to clients.
 
+With `wrong_relay`, the payload also carries `relay`: the `host:port` of
+the relay that serves the request, which the client connects to instead
+([operations.md](operations.md#several-relays)):
+
+```json
+{"code": "wrong_relay", "message": "\"user:A\" is served by relay relayd-7", "retryable": true, "relay": "relayd-7.relay.example.com:9000"}
+```
+
 | Code | Retryable | Meaning |
 |---|---|---|
 | `unauthorized` | no | the handshake credentials were rejected |
@@ -254,6 +262,9 @@ sends to clients.
 | `stream_exists` | no | an OPEN reused an active stream ID |
 | `shutting_down` | yes | the relay is draining |
 | `credential_expired` | yes | GOAWAY: the connection's signed token expired; connect again with a fresh one |
+| `credential_revoked` | yes | GOAWAY: a reload revoked the connection's credential, or removed its token, issuer or key; a fresh credential may sign in |
+| `connection_limit` | yes | the handshake: the identity is at a quota; a slot frees when one of its connections closes |
+| `wrong_relay` | yes | the handshake, an OPEN or GOAWAY: another relay serves the user; `relay` names it |
 | `idle_timeout` | yes | the connection or stream was idle too long |
 | `timeout` | yes | opening the target timed out |
 | `peer_gone` | no | the other side of the stream went away |

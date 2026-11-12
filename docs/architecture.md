@@ -38,13 +38,14 @@ legs share it: the client leg (L6) and the target leg (L1).
 
 | Layer | Package | Responsible for | Not responsible for | Design doc |
 |---|---|---|---|---|
-| L6 | `internal/ingress`, `internal/handshake`, `internal/auth` | accepting, admission limits, TLS, HELLO, authentication (static and signed tokens, certificates); ending sessions whose token expired | targets, payloads | [ingress-and-auth.md](ingress-and-auth.md) |
+| L6 | `internal/ingress`, `internal/handshake`, `internal/auth` | accepting, admission limits, TLS, HELLO, authentication (static and signed tokens, certificates), revocations, quotas per identity; ending sessions whose credential expired or was revoked | targets, payloads | [ingress-and-auth.md](ingress-and-auth.md) |
 | L6 | `internal/httpedge` | the HTTP edge: routes, token and certificate authentication, a request as a stream, the answer as a response | payloads | [edges.md](edges.md) |
 | L5 | `internal/session` | streams, flow control, control-frame scheduling, keepalive, GOAWAY/drain | routing, policy | [session.md](session.md) |
 | L4 | `internal/protocol` | wire format, envelope, error model, HELLO settings | target selection, limits | [protocol.md](protocol.md) |
 | — | `internal/transport` | framed I/O over `net.Conn`, write serialization, deadlines | stream semantics | [transport.md](transport.md) |
 | L3 | `internal/routing` | allow-lists, ACL, method authorization, registration and delegation rules, token buckets | connections, forwarding | [routing.md](routing.md) |
-| L2 | `internal/relay` | the per-stream pipeline and forwarding; a stream's principal, owner and device; the registry target's listings | parsing payloads, retries | [relay.md](relay.md) |
+| L2 | `internal/relay` | the per-stream pipeline and forwarding; a stream's principal, owner and device; the registry target's listings; sending a user's streams to the user's home relay | parsing payloads, retries | [relay.md](relay.md) |
+| — | `internal/cluster` | the members of a cluster and each user's home relay (rendezvous hashing) | connections | [operations.md](operations.md#several-relays) |
 | L1 | `internal/egress` | upstream pool, dialing, circuit breaker, open retries; HTTP targets as exchanges; registered targets on their services' connections, global or per owner and device | deciding who may send | [egress.md](egress.md), [edges.md](edges.md#http-targets) |
 | — | `internal/httpmap` | the HTTP mapping both HTTP adapters share: header rules, media types, request lines, status codes | streams | [edges.md](edges.md) |
 | Control | `internal/app`, `internal/config`, `internal/admin`, `internal/metrics`, `internal/tracing`, `internal/logging` | assembly, lifecycle, config, reload, endpoints, telemetry | forwarding | [configuration.md](configuration.md), [operations.md](operations.md), [observability.md](observability.md) |
@@ -214,9 +215,11 @@ These properties are pinned by regression tests (see
 - **Config** (`internal/config`) is strict YAML or JSON (`internal/yaml`
   converts YAML to JSON without dependencies), validated fail-closed
   before anything binds.
-- **Reload** (SIGHUP) swaps tokens and signed-token issuers, policy,
-  registration rules (revoking registrations they no longer allow) and
-  delegation rules, upstream credentials, HTTP target rules and routes,
+- **Reload** (SIGHUP) swaps tokens, signed-token issuers and
+  revocations (ending the sessions they no longer allow), policy,
+  registration rules (revoking registrations they no longer allow),
+  delegation rules, the cluster membership (sending moved devices to
+  their new home), upstream credentials, HTTP target rules and routes,
   log level and certificates. Certificates are also re-checked
   periodically.
 - **Admin** (`internal/admin`) serves `/healthz`, `/readyz`, `/metrics`

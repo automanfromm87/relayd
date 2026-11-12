@@ -152,7 +152,9 @@ A user's device registers in its owner's namespace instead of
 globally; see the next section.
 
 Registrations live in the relay's memory. With several replicas, a
-service must register with each one ([decisions.md](decisions.md), D14).
+service registering a global name must register with each one
+([decisions.md](decisions.md), D14); users' devices register with their
+home relay instead.
 
 ## User-owned services
 
@@ -192,6 +194,12 @@ carries two extensions ([protocol.md](protocol.md#extensions)):
 An owner without a device is forbidden. When the device is offline, or
 has not registered the name, the open fails with `target_unavailable`,
 which is retryable.
+
+**Several relays.** With a `cluster`, a user's devices register only
+with the user's home relay, and the owner's streams and listing are
+served only there. Elsewhere they are refused with `wrong_relay`, naming
+the home, and the SDK follows
+([operations.md](operations.md#several-relays)).
 
 **Listing.** The built-in target `relayd.registry`, method `devices`,
 lists an owner's online devices and the names each registered:

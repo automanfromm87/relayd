@@ -43,6 +43,7 @@ import (
 	"time"
 
 	"relayd/internal/auth"
+	"relayd/internal/cluster"
 	"relayd/internal/egress"
 	"relayd/internal/logging"
 	"relayd/internal/metrics"
@@ -109,6 +110,7 @@ type Peer struct {
 type Server struct {
 	opts      Options
 	policy    atomic.Pointer[routing.Policy]
+	cluster   atomic.Pointer[cluster.Membership] // nil: a single relay
 	rejectLog *logging.Sampler
 }
 
@@ -135,6 +137,22 @@ func New(opts Options) *Server {
 // already open keep the policy they started with for per-message
 // checks.
 func (s *Server) SetPolicy(p *routing.Policy) { s.policy.Store(p) }
+
+// SetCluster swaps the membership for new streams; nil is a single
+// relay. A user-owned service, and an owner's listing, are served only
+// by the owner's home relay: elsewhere the open fails with wrong_relay,
+// naming the home.
+func (s *Server) SetCluster(m *cluster.Membership) { s.cluster.Store(m) }
+
+// home refuses a stream for owner's services on any relay but owner's
+// home, telling the client where to go.
+func (s *Server) home(owner string) (protocol.ErrorInfo, bool) {
+	home, local := s.cluster.Load().Local(owner)
+	if local {
+		return protocol.ErrorInfo{}, true
+	}
+	return protocol.WrongRelay(home.Addr, "%q is served by relay %s", owner, home.ID), false
+}
 
 // Policy returns the policy in force.
 func (s *Server) Policy() *routing.Policy { return s.policy.Load() }
@@ -307,6 +325,10 @@ func (s *Server) Serve(ctx context.Context, peer Peer, down Downstream) {
 			reject("rate_limited", protocol.NewErrorInfo(protocol.CodeRateLimited, "too many new streams"), nil)
 			return
 		}
+		if info, ok := s.home(req.owner); !ok {
+			reject("wrong_relay", info, nil)
+			return
+		}
 		s.serveRegistry(ctx, down, open, req, traceID, reject, log, span, start, tlabel, mlabel)
 		return
 	}
@@ -321,6 +343,12 @@ func (s *Server) Serve(ctx context.Context, peer Peer, down Downstream) {
 	if !s.opts.Limiter.AllowOpen(req.principal, open.Target) {
 		reject("rate_limited", protocol.NewErrorInfo(protocol.CodeRateLimited, "too many new streams"), nil)
 		return
+	}
+	if req.owned {
+		if info, ok := s.home(req.owner); !ok {
+			reject("wrong_relay", info, nil)
+			return
+		}
 	}
 	for _, in := range s.opts.Interceptors {
 		if err := in(ctx, id, open); err != nil {

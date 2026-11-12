@@ -69,12 +69,13 @@ lines are listed in
  │ 4. authenticate the token: static, or signed by a configured issuer   │
  │ 5. merge with the client certificate identity, if any                 │
  │ 6. authorize the names in HELLO's serve list, if any                  │
- │ 7. send HELLO_ACK {server, session_id, subject, serve, settings}      │
- │ 8. frame limits → negotiated values                                   │
+ │ 7. admit: the right relay for a device (cluster), then the quotas     │
+ │ 8. send HELLO_ACK {server, session_id, subject, serve, settings}      │
+ │ 9. frame limits → negotiated values                                   │
  └───────────────────────────────────────────────────────────────────────┘
 ```
 
-When step 8 completes, the session starts. It uses the client's announced
+When step 9 completes, the session starts. It uses the client's announced
 `max_streams` and `stream_window_bytes` as its peer limits; see
 [protocol.md](protocol.md#handshake-payloads).
 
@@ -89,6 +90,8 @@ When step 8 completes, the session starts. It uses the client's announced
 | bad, missing or expired token | ERROR `unauthorized` | `unauthorized` |
 | a name in `serve` is invalid or listed twice | ERROR `protocol_error` | `protocol` |
 | a name in `serve` is not allowed for the identity, is a configured target, or registration is not enabled | ERROR `forbidden` | `forbidden` |
+| a user's device registering on a relay that is not the user's home ([operations.md](operations.md#several-relays)) | ERROR `wrong_relay`, with the home's address in `relay` | `wrong_relay` |
+| the identity is at a quota ([Quotas](#quotas)) | ERROR `connection_limit` (retryable) | `connection_limit` |
 
 A missing client certificate under `require_client_cert` is a TLS
 failure (`tls`), not `unauthorized`: `unauthorized` always means the
@@ -293,9 +296,80 @@ connecting again with a fresh token first: `sdk.Register` with a
 `TokenSource` replaces its registration before the token expires, new
 connection first, so callers see no gap.
 
-There is no deny list yet. To cut a user off, stop issuing them tokens:
-the last one ends within `max_lifetime_seconds`. Static tokens and
-certificates do not end their sessions; see D10's open items.
+To cut a user or a device off before its token expires, revoke it
+([Revocation](#revocation)). Static tokens and certificates do not
+expire their sessions on their own; a reload ends them when the token
+is removed or revoked.
+
+### Revocation
+
+A revocation refuses credentials before they expire, and a reload ends
+the sessions they authenticated, at once:
+
+```yaml
+auth:
+  revoked:
+  - {subject: "user:alice"}                                   # every credential of the user
+  - {subject: "user:bob", device: laptop-7f3a}                # one device
+  - {subject: "user:carol", issued_before: "2026-11-12T10:00:00Z"}   # tokens issued before
+  revoked_file: /etc/relayd/auth/revoked.yaml                 # more entries, same shape
+```
+
+| Entry | Refuses | For |
+|---|---|---|
+| `subject` | every credential of that subject (or token subject): static token, signed token, certificate | a suspended user or service |
+| `subject`, `device` | the signed tokens of that device | a lost or compromised device |
+| `subject`, `issued_before` | tokens issued before that time (`iat`); a credential without one counts as earlier | a leaked token: the user signs in again with a fresh one |
+
+`issued_before` is the usual answer to a leaked device token: the
+stolen token stops working at the next reload, and the device, whose
+`TokenSource` fetches a fresh token, signs in again at once. A token
+without `iat`, a static token and a certificate have no issue time, so
+an `issued_before` entry refuses them all.
+
+**What a reload does** (SIGHUP, with an edited `revoked`,
+`revoked_file`, `auth.tokens` or issuer key set). After swapping in the
+new credentials, relayd checks every live session (`Verifier.Recheck`):
+- a revocation matches its identity; or
+- the static token that authenticated it is no longer configured; or
+- the issuer or the key (`kid`) that signed its token is no longer
+  configured.
+
+Such a session gets GOAWAY `credential_revoked` and its open streams
+are reset right away, without the shutdown grace that a draining relay
+gives: a revoked credential gets no time. Its registrations are dropped
+first, so no new stream reaches it. relayd logs `credential revoked;
+closing the session` with the reason and counts
+`relayd_sessions_evicted_total{reason="credential_revoked"}`. A new
+handshake with a revoked credential fails with `unauthorized`, on the
+native listener and on the HTTP edge alike.
+
+A session whose handshake ran during the reload is checked once it is
+in place, so none escapes a revocation its handshake predates
+(`TestNewSessionsAreRechecked`). Certificates are not re-verified
+against a changed CA file; a compromised certificate identity is revoked
+by subject. Revocations are a file the deployment pushes to every
+relay, like the key set: relayd fetches nothing.
+
+### Quotas
+
+Once a client is authenticated, before HELLO_ACK, relayd checks what its
+identity already holds:
+
+| Quota | Applies to | Default | Counts |
+|---|---|---|---|
+| `limits.max_connections_per_user` | a signed-token user, all devices together | 32 | connections |
+| `limits.max_connections_per_device` | one device of a user | 4 | connections; a token rotation or a GOAWAY overlaps two for a moment, so it must be at least 2 |
+| `limits.max_registrations_per_user` | a signed-token user | 256 | names registered, summed over the user's connections |
+| `limits.max_connections_per_subject` | any other identity | off | connections; a static token is often shared by many processes, so set it with care |
+
+Over a quota, the handshake fails with `connection_limit`, which is
+retryable: the slot frees when one of the identity's connections closes,
+and `sdk.Register` retries with its backoff. A negative value disables
+a quota. Quotas apply to the native listener, after authentication;
+before it, the connection limits (`max_connections`,
+`max_connections_per_ip`) bound unauthenticated peers. They are
+`limits`, which need a restart to change.
 
 ### Client certificates (mTLS)
 
@@ -326,6 +400,8 @@ type Identity struct {
     TokenSubject string    // the token's subject, when a token was presented
     Device       string    // a signed token's device claim
     Expires      time.Time // when the session ends; zero for none
+    Issued       time.Time // a signed token's iat; zero when unknown
+    Credential   string    // which token authenticated it, for rechecks; never logged
 }
 ```
 

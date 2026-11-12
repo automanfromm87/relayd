@@ -42,6 +42,14 @@ type Identity struct {
 	// Expires is when the credential stops being valid; zero means it
 	// does not expire. A session ends when it does.
 	Expires time.Time
+	// Issued is when a signed token was issued (its iat claim); zero when
+	// unknown. Revocations with issued_before compare against it.
+	Issued time.Time
+	// Credential names the token that authenticated the session, so that
+	// a reload can check it is still configured: the static token's
+	// digest, or a signed token's issuer and key. Empty without a token.
+	// Never logged.
+	Credential string
 }
 
 // ErrUnauthorized is returned when a credential is missing or invalid.
@@ -149,11 +157,31 @@ func (s *TokenStore) Authenticate(_ context.Context, token string) (Identity, er
 	if token == "" {
 		return Identity{}, ErrUnauthorized
 	}
-	subject, ok := s.byHash[sha256.Sum256([]byte(token))]
+	sum := sha256.Sum256([]byte(token))
+	subject, ok := s.byHash[sum]
 	if !ok {
 		return Identity{}, ErrUnauthorized
 	}
-	return Identity{Subject: subject, Source: SourceToken, TokenSubject: subject}, nil
+	return Identity{Subject: subject, Source: SourceToken, TokenSubject: subject,
+		Credential: staticCredential + hex.EncodeToString(sum[:])}, nil
+}
+
+// staticCredential prefixes the digest of a static token in
+// Identity.Credential.
+const staticCredential = "sha256:"
+
+// Has reports whether the token with this credential (Identity.Credential
+// of a static token) is still configured, for subject.
+func (s *TokenStore) Has(credential, subject string) bool {
+	raw, err := hex.DecodeString(strings.TrimPrefix(credential, staticCredential))
+	if err != nil || len(raw) != sha256.Size || !strings.HasPrefix(credential, staticCredential) {
+		return false
+	}
+	var key [sha256.Size]byte
+	copy(key[:], raw)
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.byHash[key] == subject
 }
 
 // LoadTokenFile reads an array of TokenEntry: YAML for a .yaml or .yml
@@ -189,6 +217,8 @@ func Merge(tok Identity, certSubject string) Identity {
 	if tok.Source == SourceToken || tok.Source == SourceSigned {
 		id.TokenSubject = tok.TokenSubject
 		id.Expires = tok.Expires
+		id.Issued = tok.Issued
+		id.Credential = tok.Credential
 	}
 	return id
 }

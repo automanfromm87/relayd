@@ -94,6 +94,8 @@ second; the metrics still count every rejection.
 | `session started`, `session ended` | info | `session`, `remote`, `subject`, `auth`, `agent`, `device` for a user's device, and `serve` for a service's connection; `duration_ms`, `reason` |
 | `service registered`, `service unregistered` | info | one line per name: `target`, `session` (the service's connection), `instances` left after the change; `owner`, `device` for a user's device |
 | `credential expired; draining the session` | info | a signed token expired: `session`, `remote`, `subject`, `expired_at` |
+| `credential revoked; closing the session` | warn | a reload revoked the session's credential, or removed its token, issuer or key: `session`, `remote`, `subject`, `err` |
+| `owner moved to another relay; sending the session there` | info | a membership change moved a device's user: `session`, `remote`, `subject`, `relay` |
 | `service registration revoked` | warn | a reload withdrew the grant: `session`, `subject`, `remote` |
 | `handshake failed`, `connection rejected`, `accept failed; retrying` | warn | `remote`, `reason`, `err`; sampled at 20/s |
 | `upstream connected` | info | `target`, `endpoint`, `session` (the upstream session ID) |
@@ -293,6 +295,7 @@ complete the picture above:
 | `relayd_stream_first_response_seconds{target}` | time to the first target message with a payload, the `ttfb_ms` of the logs |
 | `relayd_stream_duration_seconds{target}` | stream lifetime |
 | `relayd_logs_suppressed_total{source}` | log lines dropped by the rate limits above |
+| `relayd_sessions_evicted_total{reason}` | sessions relayd ended early: a credential expired or revoked, a device sent to its user's new home |
 | `relayd_trace_spans_total{result}` | exported and dropped spans |
 | `relayd_http_requests_total{code}`, `relayd_http_upstream_responses_total{target,code}` | HTTP statuses at the edge and from HTTP targets, the `http_status` of the logs |
 

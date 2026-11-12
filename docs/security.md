@@ -32,7 +32,10 @@ layer documents.
 | unauthenticated access | SHA-256 token digests and/or mTLS client certificates (two factors when both are configured); an anonymous relay cannot be configured outside `dev_mode` | [ingress-and-auth.md](ingress-and-auth.md#authentication) |
 | credential leakage | only token digests in configuration; tokens never logged; the relay presents its own per-target credential and never forwards client tokens; secrets come from files or environment, not the config; the CA key is never baked into images or mounted into containers. On HTTP, `Authorization`, `X-Api-Key`, the target's `token_header` and cookies never cross in either direction, so clients never see a target's key | [ingress-and-auth.md](ingress-and-auth.md), [edges.md](edges.md#header-fields) |
 | spoofing identity towards targets | every relay-reserved extension (`0x8000`+) is stripped from frames in both directions; the stream's principal (the authenticated subject, or a user a delegation rule allows) is stamped as `0x8001` on each upstream OPEN; targets are told to trust only that. Act-as, owner, device and share (`0x8003`–`0x8006`) are read and stripped; relayd asserts a share only once it has accepted it | [protocol.md](protocol.md#extensions), [relay.md](relay.md) |
-| a stolen device token | lifetimes bounded by `max_lifetime_seconds` (an hour by default); the session ends when the token expires, even mid-connection; TLS in transit; tokens never logged. Until it expires, a stolen token works: there is no deny list yet | [ingress-and-auth.md](ingress-and-auth.md#sessions-end-with-their-credential) |
+| a stolen device token | lifetimes bounded by `max_lifetime_seconds` (an hour by default); the session ends when the token expires, even mid-connection; TLS in transit; tokens never logged. A revocation by device, or by `issued_before` the incident, refuses it at the next reload and ends its sessions at once, while the device signs in again with a fresh token | [ingress-and-auth.md](ingress-and-auth.md#revocation) |
+| a leaked signing key, static token or compromised identity | removing the key, the token or the issuer and reloading refuses it and ends every session it authenticated, at once; a revocation by subject blocks a user, a service or a certificate identity, since there is no CRL | [ingress-and-auth.md](ingress-and-auth.md#revocation) |
+| one user, or one leaked credential, taking every connection | quotas after authentication: connections per user (32) and per device (4), names registered per user (256), and optionally connections per other subject; over a quota the handshake fails with `connection_limit` | [ingress-and-auth.md](ingress-and-auth.md#quotas) |
+| a relay misdirecting a user's traffic | a user's home is computed by every relay from the same configured membership; a client is only ever sent to a configured member's `addr`, never to an address a client supplies, and verifies that relay's certificate | [operations.md](operations.md#several-relays) |
 | forged or confused tokens | EdDSA or ES256 only, matching the key's type: `none` and HMAC are refused, so no public key can serve as an HMAC secret; `crit` is refused; the unverified `iss` only selects keys, and the signature is checked before any claim is trusted; `aud`, `exp`, `nbf` and the lifetime are checked; key files hold public keys only, and a private key in one is a configuration error | [ingress-and-auth.md](ingress-and-auth.md#signed-tokens) |
 | a user posing as another identity | every signed subject is under its issuer's prefix; validation refuses static tokens under a prefix, overlapping prefixes and delegation rules that could match users; at run time a user never acts for anyone, and registers only from a device | [ingress-and-auth.md](ingress-and-auth.md#signed-tokens), [routing.md](routing.md#delegation) |
 | a user reaching another user's services | registrations are keyed by (owner, device, name), and a device's names are never global; a stream must name the device; another owner's service is reachable only through a delegator declaring a share, which is logged and passed to the service; a listing follows the same rules | [routing.md](routing.md#user-owned-services) |
@@ -63,10 +66,11 @@ layer documents.
 - **Replay and delivery guarantees.** Delivery is at most once, in order
   within a stream. There is no replay protection at the relay.
 - **Token lifecycle.** Static tokens do not expire on their own, and
-  sessions authenticated by certificate or static token do not end when
-  a certificate expires. Signed tokens expire and end their sessions,
-  but one device cannot be cut off before its token expires: there is no
-  deny list yet (D10 in [decisions.md](decisions.md)). Who issues and
+  sessions authenticated by certificate do not end when the certificate
+  expires, or when the CA file changes. Signed tokens expire and end
+  their sessions; revocations and removed credentials end theirs at a
+  reload (D10 in [decisions.md](decisions.md)). Revocations reach a
+  relay only when it reloads: push them to every relay. Who issues and
   revokes credentials is an organizational decision (open question 5 in
   the [README](../README.md#open-questions)).
 - **Proof that a user asked.** A delegator's act-as is trusted as is;
@@ -92,6 +96,14 @@ layer documents.
 - [ ] Delegation granted only to the platform's identity, for the
       users' prefix only; registration rules for users listing the names
       devices may serve.
+- [ ] A revocation drill rehearsed: a revocation pushed to every relay
+      and reloaded, and a leaked signing key replaced the same way.
+- [ ] Quotas sized for the largest legitimate user (devices × 2 during
+      rotations), and `max_connections_per_subject` set for identities
+      that are not shared.
+- [ ] With several relays: the same `cluster.members` on every relay, a
+      certificate naming every member's host, and every `addr`
+      reachable by devices and the platform.
 - [ ] An ACL that grants each subject only the targets and methods it
       needs.
 - [ ] Registration rules that grant each service identity only its own

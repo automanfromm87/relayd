@@ -146,8 +146,9 @@ certificates.
 Signed device tokens are bearer tokens like any other
 ([ingress-and-auth.md](ingress-and-auth.md#signed-tokens)): the subject
 is the user, and the ACL decides what that user may call. The token is
-checked when the request arrives; a request still running when it
-expires is not cut.
+checked, against the revocations too, when the request arrives; a
+request still running when it expires or is revoked is not cut. The
+quotas per identity apply to native connections, not to HTTP requests.
 
 ### A request becomes a stream
 

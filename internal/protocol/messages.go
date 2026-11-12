@@ -12,6 +12,9 @@ import (
 const (
 	CodeUnauthorized      = "unauthorized"
 	CodeCredentialExpired = "credential_expired"
+	CodeCredentialRevoked = "credential_revoked"
+	CodeConnectionLimit   = "connection_limit"
+	CodeWrongRelay        = "wrong_relay"
 	CodeForbidden         = "forbidden"
 	CodeRateLimited       = "rate_limited"
 	CodeUnknownTarget     = "unknown_target"
@@ -38,7 +41,8 @@ const (
 func IsRetryable(code string) bool {
 	switch code {
 	case CodeRateLimited, CodeTargetUnavailable, CodeTargetBusy, CodeStreamLimit,
-		CodeResourceExhausted, CodeShuttingDown, CodeIdleTimeout, CodeTimeout, CodeCredentialExpired:
+		CodeResourceExhausted, CodeShuttingDown, CodeIdleTimeout, CodeTimeout, CodeCredentialExpired,
+		CodeCredentialRevoked, CodeConnectionLimit, CodeWrongRelay:
 		return true
 	}
 	return false
@@ -49,6 +53,17 @@ type ErrorInfo struct {
 	Code      string `json:"code"`
 	Message   string `json:"message,omitempty"`
 	Retryable bool   `json:"retryable,omitempty"`
+	// Relay, with CodeWrongRelay, is the address (host:port) of the relay
+	// that serves the request: the client connects there instead.
+	Relay string `json:"relay,omitempty"`
+}
+
+// WrongRelay is the refusal of a request that another relay serves, at
+// addr.
+func WrongRelay(addr, format string, a ...any) ErrorInfo {
+	e := Errorf(CodeWrongRelay, format, a...)
+	e.Relay = addr
+	return e
 }
 
 // NewErrorInfo builds an ErrorInfo with Retryable derived from code.
@@ -92,6 +107,7 @@ const MaxControlPayload = 4 << 10
 func (e ErrorInfo) Compact() ErrorInfo {
 	e.Code = truncateUTF8(e.Code, 64)
 	e.Message = truncateUTF8(e.Message, maxLegacyMessage)
+	e.Relay = truncateUTF8(e.Relay, 256)
 	return e
 }
 

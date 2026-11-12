@@ -33,31 +33,53 @@ const (
 
 // platformKey signs device tokens like the platform would.
 type platformKey struct {
+	kid  string
 	priv ed25519.PrivateKey
 	jwks string // path of the JWKS file with the public key
 }
 
-func newPlatformKey(t *testing.T) platformKey {
+func newPlatformKey(t *testing.T) platformKey { return newSigningKey(t, "k1") }
+
+// newSigningKey makes a key with ID kid, and a JWKS file holding it.
+func newSigningKey(t *testing.T, kid string) platformKey {
 	t.Helper()
-	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
-	b, _ := json.Marshal(map[string]any{"keys": []map[string]string{
-		{"kty": "OKP", "crv": "Ed25519", "kid": "k1", "x": base64.RawURLEncoding.EncodeToString(pub)},
-	}})
-	path := filepath.Join(t.TempDir(), "platform.jwks.json")
+	k := platformKey{kid: kid, priv: priv, jwks: filepath.Join(t.TempDir(), "platform.jwks.json")}
+	writeJWKS(t, k.jwks, k)
+	return k
+}
+
+// writeJWKS writes the public keys of keys to path.
+func writeJWKS(t *testing.T, path string, keys ...platformKey) {
+	t.Helper()
+	var set []map[string]string
+	for _, k := range keys {
+		pub := k.priv.Public().(ed25519.PublicKey)
+		set = append(set, map[string]string{"kty": "OKP", "crv": "Ed25519", "kid": k.kid, "x": base64.RawURLEncoding.EncodeToString(pub)})
+	}
+	b, _ := json.Marshal(map[string]any{"keys": set})
 	if err := os.WriteFile(path, b, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	return platformKey{priv: priv, jwks: path}
 }
 
 // token signs a device token for user sub on device, expiring at exp.
 func (k platformKey) token(sub, device string, exp time.Time) string {
+	return k.signed(sub, device, time.Time{}, exp)
+}
+
+// signed signs a device token, with an iat claim unless iat is zero.
+func (k platformKey) signed(sub, device string, iat, exp time.Time) string {
 	enc := base64.RawURLEncoding.EncodeToString
-	h, _ := json.Marshal(map[string]string{"alg": "EdDSA", "kid": "k1", "typ": "JWT"})
-	c, _ := json.Marshal(map[string]any{"iss": testIssuer, "aud": "relayd", "sub": sub, "device": device, "exp": exp.Unix()})
+	h, _ := json.Marshal(map[string]string{"alg": "EdDSA", "kid": k.kid, "typ": "JWT"})
+	claims := map[string]any{"iss": testIssuer, "aud": "relayd", "sub": sub, "device": device, "exp": exp.Unix()}
+	if !iat.IsZero() {
+		claims["iat"] = iat.Unix()
+	}
+	c, _ := json.Marshal(claims)
 	input := enc(h) + "." + enc(c)
 	return input + "." + enc(ed25519.Sign(k.priv, []byte(input)))
 }

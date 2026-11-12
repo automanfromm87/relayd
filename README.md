@@ -25,6 +25,12 @@ increment.
   its owner's namespace; the platform lists a user's devices and calls
   the one it picks, on the user's behalf. Other users need the owner's
   share ([docs/routing.md](docs/routing.md#user-owned-services)).
+  Credentials can be revoked at a reload, ending their sessions at once;
+  quotas bound what one user or device may hold
+  ([docs/ingress-and-auth.md](docs/ingress-and-auth.md#revocation)).
+- Users spread over several relays: each user has a home relay, chosen
+  by hashing, and the other relays send devices and the platform there
+  ([docs/operations.md](docs/operations.md#several-relays)).
 - Configuration is one YAML (or JSON) file, validated fail-closed.
 - Every stream has one W3C trace ID across logs, spans and both legs.
   Spans are exported over OTLP/HTTP; metrics are Prometheus
@@ -396,11 +402,12 @@ The SDK:
     starting.
 - **Operations** ([docs/operations.md](docs/operations.md)):
   - SIGTERM drains gracefully (`/readyz` → 503, GOAWAY, bounded drain);
-  - SIGHUP reloads tokens, signed-token issuers and their keys, policy,
-    registration and delegation rules, upstream credentials, HTTP routes,
-    HTTP targets' methods and headers, the log level and certificates.
-    Registered services, and new users and devices, need no reload at
-    all;
+  - SIGHUP reloads tokens, signed-token issuers and their keys,
+    revocations, policy, registration and delegation rules, the cluster
+    membership, upstream credentials, HTTP routes, HTTP targets' methods
+    and headers, the log level and certificates. A reload ends the
+    sessions whose credential it revoked or removed. Registered services,
+    and new users and devices, need no reload at all;
   - Prometheus metrics, structured logs and a troubleshooting table.
 - **Observability** ([docs/observability.md](docs/observability.md)):
   - one W3C trace ID per stream, in every log line, both spans, OPEN_ACK
@@ -438,9 +445,9 @@ affected layer. Full records, with reasons and rejected options, are in
 | D9 | Where TLS terminates | L6, L1 | both legs + mTLS | implemented: certificate hot reload |
 | D10 | Authentication and authorization | L6, L3 | tokens + certificate identity, per-message authz | implemented: hashed tokens, platform-signed device tokens that end their sessions, delegation, identity ACL, per-message authz, identity stamping |
 | D11 | Upstream connection management | L1 | per-target pools + health checks | implemented: multiplexed pool, pool-owned dials, breaker, keepalive |
-| D12 | Rate limiting and quotas | L3 | per session, target, message type | implemented: open rejection, message/byte shaping |
+| D12 | Rate limiting and quotas | L3 | per session, target, message type | implemented: open rejection, message/byte shaping, connection and registration quotas per user, device and subject |
 | D13 | Observability | control | count messages, never log payloads | implemented: Prometheus, structured logs, W3C Trace Context, OTLP/HTTP span export |
-| D14 | Deployment and scaling | all | single instance first | partial: single instance, graceful shutdown, Kubernetes example; no clustering |
+| D14 | Deployment and scaling | all | single instance first | partial: graceful shutdown, Kubernetes example; a home relay per user by rendezvous hashing, with redirects; no shared state |
 
 ## Open questions
 
@@ -487,8 +494,8 @@ the answers may change the baselines above.
 - **Phase 3** — QUIC ingress, clustering, service discovery. Starts only
   once phases 0–2 are validated. *Brought forward:* services register
   themselves over their own connection, users' devices in their owners'
-  namespaces (D5); registrations are per instance until clustering
-  exists (D14).
+  namespaces (D5); users are spread over relays by a home relay each,
+  while global registrations stay per instance (D14).
 
 A phase is not finished when a feature exists. It is finished when a
 decision point has been confirmed or overturned by measurement, and the
@@ -515,14 +522,18 @@ result has been written back into its decision record.
   only; a service that also calls opens a second one.
 - **Header encoding:** binary only; no JSON or Protobuf header encoding
   (D3).
-- **Single instance:** sessions live in memory. Restarts rely on GOAWAY
-  and client reconnects; there is no clustering or shared state (D14).
+- **State in memory:** sessions and registrations live in each relay's
+  memory. Restarts rely on GOAWAY and client reconnects; relays share no
+  state (D14).
 - **Delivery:** at most once, in order within a stream (D8).
-- **Users' devices:** a device's token works until it expires, since
-  there is no deny list yet; a `Client` reconnects when its token's
-  session ends rather than refreshing early (`Register` does refresh
-  early); listing and registrations hold per relay instance (D14);
+- **Users' devices:** revocations take effect at a reload, which every
+  relay must get; a `Client` reconnects when its token's session ends
+  rather than refreshing early (`Register` does refresh early);
   delegation is native-protocol only, so HTTP clients act as themselves.
+- **Several relays:** a user's services live on the user's home relay,
+  so they are unavailable while it is down; every relay needs an address
+  clients can reach. Global registrations are still per relay, and there
+  is no shared state (D14).
 - **Revocation:** no CRL or OCSP; use short-lived certificates and
   tokens.
 - **Per-IP limits:** behind an L4 load balancer they see the balancer's

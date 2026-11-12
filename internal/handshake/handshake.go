@@ -39,6 +39,11 @@ const (
 	ReasonUnauthorized = "unauthorized"
 	ReasonForbidden    = "forbidden" // a registration the server refused
 	ReasonClosed       = "closed"
+	// ReasonConnectionLimit: the identity is at its connection quota.
+	ReasonConnectionLimit = "connection_limit"
+	// ReasonWrongRelay: another relay serves the client; it was sent
+	// there.
+	ReasonWrongRelay = "wrong_relay"
 )
 
 // Error is a classified handshake failure.
@@ -95,6 +100,12 @@ type ServerOptions struct {
 	// handshake: a protocol.ErrorInfo is sent as is, any other error as
 	// forbidden. nil refuses every registration.
 	Serve func(id auth.Identity, names []string) error
+	// Admit, when set, admits the authenticated client after the serve
+	// check and before HELLO_ACK: a placement or quota check. A non-nil
+	// error refuses the handshake, sent like Serve's; otherwise release,
+	// if not nil, is returned in Result.Release, or called here if the
+	// handshake fails after all.
+	Admit func(id auth.Identity, serve []string) (release func(), err error)
 }
 
 // Result is a successful server handshake.
@@ -106,6 +117,21 @@ type Result struct {
 	Agent string
 	// Serve holds the target names the client registered, if any.
 	Serve []string
+	// Release undoes Admit; the caller calls it once the connection ends.
+	// Never nil.
+	Release func()
+}
+
+// reasonOf is the failure reason of a refusal by a hook.
+func reasonOf(code string) string {
+	switch code {
+	case protocol.CodeConnectionLimit:
+		return ReasonConnectionLimit
+	case protocol.CodeWrongRelay:
+		return ReasonWrongRelay
+	default:
+		return ReasonForbidden
+	}
 }
 
 // Server runs the TLS handshake, reads HELLO, authenticates, and replies
@@ -142,6 +168,16 @@ func Server(ctx context.Context, conn transport.Conn, opts ServerOptions) (Resul
 		_ = conn.WriteEnvelope(ctx, protocol.ErrorFrame(0, protocol.NewErrorInfo(code, msg)))
 		return Result{}, &Error{Reason: reason, Err: cause}
 	}
+	// refuse sends a hook's refusal: an ErrorInfo as is, so that fields
+	// such as Relay reach the client; anything else as forbidden.
+	refuse := func(err error) (Result, error) {
+		var info protocol.ErrorInfo
+		if !errors.As(err, &info) {
+			info = protocol.NewErrorInfo(protocol.CodeForbidden, err.Error())
+		}
+		_ = conn.WriteEnvelope(ctx, protocol.ErrorFrame(0, info.Compact()))
+		return Result{}, &Error{Reason: reasonOf(info.Code), Err: err}
+	}
 	if env.Kind != protocol.KindHello {
 		return fail(ReasonProtocol, protocol.CodeProtocol, "expected HELLO", fmt.Errorf("got %s", env.Kind))
 	}
@@ -166,23 +202,31 @@ func Server(ctx context.Context, conn transport.Conn, opts ServerOptions) (Resul
 			err = opts.Serve(id, hello.Serve)
 		}
 		if err != nil {
-			var info protocol.ErrorInfo
-			if !errors.As(err, &info) {
-				info = protocol.NewErrorInfo(protocol.CodeForbidden, err.Error())
-			}
-			return fail(ReasonForbidden, info.Code, info.Message, err)
+			return refuse(err)
+		}
+	}
+	release := func() {}
+	if opts.Admit != nil {
+		r, err := opts.Admit(id, hello.Serve)
+		if err != nil {
+			return refuse(err)
+		}
+		if r != nil {
+			release = r
 		}
 	}
 	ack, err := protocol.HelloAckFrame(protocol.HelloAck{Server: opts.Server, SessionID: opts.SessionID, Subject: id.Subject, Serve: hello.Serve, Settings: local})
 	if err != nil {
+		release()
 		return Result{}, &Error{Reason: ReasonProtocol, Err: err}
 	}
 	if err := conn.WriteEnvelope(ctx, ack); err != nil {
+		release()
 		return Result{}, &Error{Reason: classify(err), Err: err}
 	}
 	peer := hello.Settings.WithDefaults()
 	conn.SetLimits(transport.Limits{MaxRecvPayload: local.MaxPayloadBytes, MaxSendPayload: peer.MaxPayloadBytes})
-	return Result{Identity: id, Peer: peer, Agent: hello.Agent, Serve: hello.Serve}, nil
+	return Result{Identity: id, Peer: peer, Agent: hello.Agent, Serve: hello.Serve, Release: release}, nil
 }
 
 // Client runs the TLS handshake, sends HELLO and waits for HELLO_ACK.

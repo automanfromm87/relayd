@@ -4,9 +4,9 @@
 # (configs/local-tls.yaml) + the echo smoke client, the HTTP edge with
 # curl, a service that registers itself, a user's device that signs in
 # with a platform-signed token and the platform calling it for the user,
-# a reload of routes and header rules on SIGHUP, a bad-token check, a
-# short benchmark, a metrics check and a graceful SIGTERM. Uses ports
-# 8443, 9000, 9001, 9002 and 9090.
+# its revocation on SIGHUP, a reload of routes and header rules, a
+# bad-token check, a short benchmark, a metrics check and a graceful
+# SIGTERM. Uses ports 8443, 9000, 9001, 9002 and 9090.
 #
 # Usage: ./scripts/smoke.sh [bench-duration]
 set -eu
@@ -160,14 +160,23 @@ echo "$out" | grep -q forbidden || fail "a device as a caller: want forbidden, g
 code=$(edge -o /dev/null -w '%{http_code}' -d x https://127.0.0.1:8443/local/echo)
 [ "$code" = 503 ] || fail "alice's local-echo answered as the global name: $code, want 503"
 echo "SMOKE: another user needs alice's share; a device cannot call; alice's service is not a global name"
-kill -TERM "$DEV_PID"
-wait "$DEV_PID" || fail "the device did not stop cleanly"
+# Revoke the laptop on SIGHUP: the reload ends its session at once, and
+# its token is refused from then on, so the device gives up.
+awk '{ print } /^auth:$/ { print "  revoked: [{subject: \"user:alice\", device: laptop}]" }' \
+	"$LOGS/relayd.yaml" >"$LOGS/relayd.yaml.new"
+mv "$LOGS/relayd.yaml.new" "$LOGS/relayd.yaml"
+kill -HUP "$RELAYD_PID"
+waitlog 'credential revoked; closing the session'
+if wait "$DEV_PID"; then
+	fail "the revoked device kept registering"
+fi
 DEV_PID=""
+grep -q unauthorized "$LOGS/device.log" || fail "the revoked device was not refused as unauthorized"
 waitlog 'service unregistered.*owner=user:alice device=laptop'
 # shellcheck disable=SC2086
 out=$("$BIN/echo" -mode devices -act-as user:alice $CLIENT) || fail "list alice's devices"
-[ "$out" = '{"owner":"user:alice","devices":[]}' ] || fail "alice's devices once offline: got $out"
-echo "SMOKE: the device went offline and left alice's listing"
+[ "$out" = '{"owner":"user:alice","devices":[]}' ] || fail "alice's devices once revoked: got $out"
+echo "SMOKE: SIGHUP revoked the device: its session ended at once, its token is refused, its listing is empty"
 
 # SIGHUP reloads routes and HTTP target settings without a restart:
 # /echo moves to /v2/echo, and the target's X-Echo-Caller stops crossing.
@@ -200,6 +209,8 @@ curl -s http://127.0.0.1:9090/metrics | grep -q 'relayd_target_up{target="local-
 	fail "metrics do not show the registered service gone"
 curl -s http://127.0.0.1:9090/metrics | grep -q 'relayd_streams_total{target="relayd.registry",method="devices",result="ok"}' ||
 	fail "metrics do not show device listings"
+curl -s http://127.0.0.1:9090/metrics | grep -q 'relayd_sessions_evicted_total{reason="credential_revoked"} 1' ||
+	fail "metrics do not show the revoked session"
 echo "smoke: metrics ok"
 
 kill -TERM "$RELAYD_PID"

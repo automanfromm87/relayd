@@ -320,3 +320,67 @@ func TestHandshakeServe(t *testing.T) {
 		})
 	}
 }
+
+// Admit runs after authentication: its refusal reaches the client whole
+// (a wrong_relay names the relay to use), with its own failure reason;
+// an admitted client gets its release back in the Result.
+func TestHandshakeAdmit(t *testing.T) {
+	run := func(t *testing.T, admit func(auth.Identity, []string) (func(), error)) (Result, error, protocol.HelloAck, error) {
+		cc, sc := tcpPair(t)
+		type result struct {
+			res Result
+			err error
+		}
+		resCh := make(chan result, 1)
+		go func() {
+			res, err := Server(context.Background(), transport.Wrap(sc), ServerOptions{Authenticator: tokens(t, "tok"), Admit: admit})
+			resCh <- result{res, err}
+		}()
+		ack, err := Client(context.Background(), transport.Wrap(cc), protocol.Hello{Token: "tok"}, time.Second)
+		got := <-resCh
+		return got.res, got.err, ack, err
+	}
+	released := 0
+	res, serr, _, cerr := run(t, func(id auth.Identity, _ []string) (func(), error) {
+		if id.Subject == "" {
+			t.Error("Admit runs after authentication")
+		}
+		return func() { released++ }, nil
+	})
+	if serr != nil || cerr != nil {
+		t.Fatalf("admitted: server %v, client %v", serr, cerr)
+	}
+	res.Release()
+	if released != 1 {
+		t.Fatal("Result.Release is the hook's release")
+	}
+
+	for _, c := range []struct {
+		name   string
+		err    error
+		reason string
+	}{
+		{"wrong relay", protocol.WrongRelay("relay-7:9000", "served by relay-7"), ReasonWrongRelay},
+		{"over quota", protocol.Errorf(protocol.CodeConnectionLimit, "too many"), ReasonConnectionLimit},
+		{"a plain error", errors.New("no"), ReasonForbidden},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			_, serr, _, cerr := run(t, func(auth.Identity, []string) (func(), error) { return nil, c.err })
+			var he *Error
+			if !errors.As(serr, &he) || he.Reason != c.reason {
+				t.Fatalf("server: %v, want reason %s", serr, c.reason)
+			}
+			var re *RejectedError
+			if !errors.As(cerr, &re) {
+				t.Fatalf("client: %v", cerr)
+			}
+			var want protocol.ErrorInfo
+			if !errors.As(c.err, &want) {
+				want = protocol.NewErrorInfo(protocol.CodeForbidden, "no")
+			}
+			if re.Info.Code != want.Code || re.Info.Relay != want.Relay || re.Info.Retryable != want.Retryable {
+				t.Fatalf("client got %+v, want %+v", re.Info, want)
+			}
+		})
+	}
+}

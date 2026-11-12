@@ -101,3 +101,51 @@ func TestPerIPLimit(t *testing.T) {
 		t.Fatalf("rejected_ip_limit = %d", n)
 	}
 }
+
+// A reload may swap the credentials while a handshake runs: every new
+// session is checked once it is in place, so none escapes a revocation
+// that its handshake predates.
+func TestNewSessionsAreRechecked(t *testing.T) {
+	ln, err := transport.Listen("127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := metrics.NewRelay("test", nil)
+	tokens, _ := auth.NewTokenStore(nil)
+	var revoked atomic.Bool
+	srv := New(Options{Authenticator: tokens, Metrics: m,
+		Handler: session.HandlerFunc(func(context.Context, *session.Session, *session.Stream) {}),
+		Recheck: func(auth.Identity) error {
+			if revoked.Load() {
+				return errors.New("revoked")
+			}
+			return nil
+		}})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = srv.Serve(ctx, ln) }()
+	cctx, ccancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer ccancel()
+
+	// The revocation lands after authentication, before the session is
+	// in place: the handshake succeeds, then GOAWAY ends the session.
+	revoked.Store(true)
+	conn, _ := transport.Dial(cctx, ln.Addr().String(), time.Second)
+	defer conn.Close()
+	if _, err := handshake.Client(cctx, conn, protocol.Hello{}, time.Second); err != nil {
+		t.Fatal(err)
+	}
+	sess := session.New(conn, nil, session.Config{})
+	go func() { _ = sess.Run(context.Background()) }()
+	select {
+	case <-sess.PeerGoingAway():
+	case <-cctx.Done():
+		t.Fatal("a session revoked during its handshake kept running")
+	}
+	if info := sess.PeerGoAwayInfo(); info.Code != protocol.CodeCredentialRevoked {
+		t.Fatalf("GOAWAY %+v, want credential_revoked", info)
+	}
+	if n := m.SessionsEvicted.With("credential_revoked").Value(); n != 1 {
+		t.Fatalf("%d sessions evicted", n)
+	}
+}

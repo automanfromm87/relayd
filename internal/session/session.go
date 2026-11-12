@@ -217,19 +217,20 @@ type Session struct {
 	ctx    context.Context // canceled when the session closes
 	cancel context.CancelFunc
 
-	mu            sync.Mutex
-	identity      auth.Identity
-	streams       map[uint32]*Stream
-	peerStreams   int
-	localStreams  int
-	nextID        uint32
-	goingAway     bool
-	peerGoingAway bool
-	closed        bool
-	closeErr      error
-	idleSince     time.Time
-	recent        recentIDs
-	changed       chan struct{} // closed and replaced when the stream set shrinks
+	mu             sync.Mutex
+	identity       auth.Identity
+	streams        map[uint32]*Stream
+	peerStreams    int
+	localStreams   int
+	nextID         uint32
+	goingAway      bool
+	peerGoingAway  bool
+	peerGoAwayInfo protocol.ErrorInfo
+	closed         bool
+	closeErr       error
+	idleSince      time.Time
+	recent         recentIDs
+	changed        chan struct{} // closed and replaced when the stream set shrinks
 
 	done       chan struct{}
 	peerGoAway chan struct{}
@@ -306,6 +307,14 @@ func (s *Session) Done() <-chan struct{} { return s.done }
 
 // PeerGoingAway is closed when the peer sends GOAWAY.
 func (s *Session) PeerGoingAway() <-chan struct{} { return s.peerGoAway }
+
+// PeerGoAwayInfo returns why the peer is going away: the payload of its
+// GOAWAY, once PeerGoingAway is closed; the zero ErrorInfo before.
+func (s *Session) PeerGoAwayInfo() protocol.ErrorInfo {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.peerGoAwayInfo
+}
 
 // Closed reports whether the session closed.
 func (s *Session) Closed() bool {
@@ -574,6 +583,7 @@ func (s *Session) dispatch(env *protocol.Envelope) error {
 		s.mu.Lock()
 		if !s.peerGoingAway {
 			s.peerGoingAway = true
+			s.peerGoAwayInfo = protocol.ParseErrorInfo(env.Payload)
 			close(s.peerGoAway)
 		}
 		s.mu.Unlock()

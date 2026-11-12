@@ -51,7 +51,11 @@ OPEN ─▶ request ─▶ policy ─▶ known target ─▶ open rate ─▶ in
 3. **Target.** The target must be configured, registered, or a name a
    registration rule allows; a user-owned service is always known, and
    unavailable while its device is offline.
-4. **Open rate.** One token from the (principal, target) bucket.
+4. **Open rate.** One token from the (principal, target) bucket. Then,
+   for a user-owned service (and, before it is answered, for a listing),
+   the owner's home: on any other relay of a cluster the open fails with
+   `wrong_relay`, which names the home
+   ([operations.md](operations.md#several-relays)).
 5. **Interceptors**, if the embedding program configured any.
 6. **The upstream header** is built from the client's OPEN:
    - `stream_id` cleared (the upstream session assigns its own);
@@ -84,6 +88,7 @@ can act on and no internal detail:
 | policy denies, or a delegation or ownership rule refuses the request | `forbidden` | `forbidden` |
 | target not configured, and neither `allow_targets` nor `acl` is set (otherwise the policy already answered `forbidden`) | `unknown_target` | `unknown_target` |
 | open rate exceeded | `rate_limited` | `rate_limited` |
+| a user's services, on a relay that is not the user's home | `wrong_relay` | `wrong_relay`, with the home in `relay` |
 | interceptor refuses | `intercepted` | the interceptor's code, else `forbidden` |
 | target rejects the OPEN | `target_rejected` | the target's own code |
 | every upstream connection is full | `target_busy` | `target_busy` |

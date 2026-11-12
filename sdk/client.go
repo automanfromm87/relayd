@@ -60,6 +60,10 @@ type ClientConfig struct {
 	// connection lost. Default slog.Default(); use
 	// slog.New(slog.DiscardHandler) to silence them.
 	Logger *slog.Logger
+
+	// pinnedName records that TLS.ServerName was set by the caller, so it
+	// is verified on every relay; otherwise each relay's host is.
+	pinnedName bool
 }
 
 func (cfg ClientConfig) withDefaults() (ClientConfig, error) {
@@ -90,6 +94,7 @@ func (cfg ClientConfig) withDefaults() (ClientConfig, error) {
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
 	}
+	cfg.pinnedName = cfg.TLS != nil && cfg.TLS.ServerName != ""
 	if cfg.TLS != nil && cfg.TLS.ServerName == "" && !cfg.TLS.InsecureSkipVerify {
 		host, _, err := net.SplitHostPort(cfg.Addr)
 		if err != nil {
@@ -100,6 +105,31 @@ func (cfg ClientConfig) withDefaults() (ClientConfig, error) {
 		cfg.TLS = t
 	}
 	return cfg, nil
+}
+
+// tlsFor returns the TLS configuration for dialing addr: the configured
+// one for Addr, or for another relay (one relayd sent this client to)
+// the same with that relay's host as the name to verify, unless the
+// caller pinned ServerName.
+func (cfg ClientConfig) tlsFor(addr string) *tls.Config {
+	if cfg.TLS == nil || addr == cfg.Addr || cfg.pinnedName || cfg.TLS.InsecureSkipVerify {
+		return cfg.TLS
+	}
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return cfg.TLS // the dial reports the bad address
+	}
+	t := cfg.TLS.Clone()
+	t.ServerName = host
+	return t
+}
+
+// dial opens a TLS (or, without TLS, plain) connection to addr.
+func (cfg ClientConfig) dial(ctx context.Context, addr string) (transport.Conn, error) {
+	if t := cfg.tlsFor(addr); t != nil {
+		return transport.DialTLS(ctx, addr, t, cfg.DialTimeout)
+	}
+	return transport.Dial(ctx, addr, cfg.DialTimeout)
 }
 
 // token returns the token for a new connection.
@@ -124,17 +154,34 @@ func (cfg ClientConfig) token(ctx context.Context) (string, error) {
 // are already open keep their connection until they finish. An Open
 // that fails because the connection went away is retried once on a new
 // connection: no stream data has been sent at that point.
+//
+// With several relays, a user's services live on the user's home relay.
+// An Open (or Devices) for them that reaches another relay is refused
+// with wrong_relay, naming the home: the Client then opens the stream
+// there, on a connection of its own to that relay, and remembers the
+// home for the owner's next streams.
 type Client struct {
 	cfg    ClientConfig
 	ctx    context.Context // canceled by Close
 	cancel context.CancelFunc
 
-	mu      sync.Mutex
+	mu     sync.Mutex
+	relays map[string]*relayConns // by address; cfg.Addr is the primary
+	homes  map[string]string      // owner → home relay, learned from wrong_relay
+	closed bool
+}
+
+// relayConns are the connections to one relay: the current one, a dial
+// in progress, and those going away, still finishing streams.
+type relayConns struct {
+	addr    string
 	cur     *conn
 	dial    *dialCall
-	retired map[*conn]struct{} // going away, still finishing streams
-	closed  bool
+	retired map[*conn]struct{}
 }
+
+// maxHomes bounds the owners whose home relay a Client remembers.
+const maxHomes = 1 << 16
 
 type conn struct {
 	sess *session.Session
@@ -166,37 +213,43 @@ func Dial(ctx context.Context, cfg ClientConfig) (*Client, error) {
 		return nil, err
 	}
 	cctx, cancel := context.WithCancel(context.Background())
-	c := &Client{cfg: cfg, ctx: cctx, cancel: cancel, retired: map[*conn]struct{}{}}
-	if _, err := c.conn(ctx); err != nil {
+	c := &Client{cfg: cfg, ctx: cctx, cancel: cancel, relays: map[string]*relayConns{}, homes: map[string]string{}}
+	if _, err := c.conn(ctx, cfg.Addr); err != nil {
 		_ = c.Close()
 		return nil, err
 	}
 	return c, nil
 }
 
-// conn returns the current connection, dialing a new one when there is
-// none or it can no longer open streams. Concurrent callers share one
-// dial. The dial is bounded by DialTimeout, not by ctx, so one caller
-// giving up does not fail the others; ctx only bounds this caller's wait.
-func (c *Client) conn(ctx context.Context) (*conn, error) {
+// conn returns the current connection to the relay at addr, dialing a
+// new one when there is none or it can no longer open streams.
+// Concurrent callers share one dial. The dial is bounded by DialTimeout,
+// not by ctx, so one caller giving up does not fail the others; ctx only
+// bounds this caller's wait.
+func (c *Client) conn(ctx context.Context, addr string) (*conn, error) {
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
 		return nil, ErrClientClosed
 	}
-	if cur := c.cur; cur != nil {
+	rc := c.relays[addr]
+	if rc == nil {
+		rc = &relayConns{addr: addr, retired: map[*conn]struct{}{}}
+		c.relays[addr] = rc
+	}
+	if cur := rc.cur; cur != nil {
 		if cur.usable() {
 			c.mu.Unlock()
 			return cur, nil
 		}
-		c.retireLocked(cur)
-		c.cur = nil
+		c.retireLocked(rc, cur)
+		rc.cur = nil
 	}
-	call := c.dial
+	call := rc.dial
 	if call == nil {
 		call = &dialCall{done: make(chan struct{})}
-		c.dial = call
-		go c.runDial(call)
+		rc.dial = call
+		go c.runDial(rc, call)
 	}
 	c.mu.Unlock()
 	select {
@@ -207,10 +260,10 @@ func (c *Client) conn(ctx context.Context) (*conn, error) {
 	}
 }
 
-func (c *Client) runDial(call *dialCall) {
-	cn, err := c.connect(c.ctx)
+func (c *Client) runDial(rc *relayConns, call *dialCall) {
+	cn, err := c.connect(c.ctx, rc.addr)
 	c.mu.Lock()
-	c.dial = nil
+	rc.dial = nil
 	switch {
 	case err != nil:
 		call.err = err
@@ -218,7 +271,7 @@ func (c *Client) runDial(call *dialCall) {
 		_ = cn.sess.Close()
 		call.err = ErrClientClosed
 	default:
-		c.cur, call.conn = cn, cn
+		rc.cur, call.conn = cn, cn
 	}
 	c.mu.Unlock()
 	close(call.done)
@@ -226,28 +279,22 @@ func (c *Client) runDial(call *dialCall) {
 
 // retireLocked lets a connection that is going away finish its streams,
 // then closes it. Client.Close ends the wait.
-func (c *Client) retireLocked(cn *conn) {
+func (c *Client) retireLocked(rc *relayConns, cn *conn) {
 	if cn.sess.Closed() {
 		return
 	}
-	c.retired[cn] = struct{}{}
+	rc.retired[cn] = struct{}{}
 	go func() {
 		cn.sess.Drain(c.ctx, protocol.NewErrorInfo(protocol.CodeCanceled, "client closed"))
 		c.mu.Lock()
-		delete(c.retired, cn)
+		delete(rc.retired, cn)
 		c.mu.Unlock()
 	}()
 }
 
-func (c *Client) connect(ctx context.Context) (*conn, error) {
+func (c *Client) connect(ctx context.Context, addr string) (*conn, error) {
 	cfg := c.cfg
-	var tc transport.Conn
-	var err error
-	if cfg.TLS != nil {
-		tc, err = transport.DialTLS(ctx, cfg.Addr, cfg.TLS, cfg.DialTimeout)
-	} else {
-		tc, err = transport.Dial(ctx, cfg.Addr, cfg.DialTimeout)
-	}
+	tc, err := cfg.dial(ctx, addr)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrUnavailable, err)
 	}
@@ -264,7 +311,7 @@ func (c *Client) connect(ctx context.Context) (*conn, error) {
 		if errors.As(err, &re) {
 			return nil, infoError(re.Info, true)
 		}
-		return nil, fmt.Errorf("%w: %s: %v", ErrUnavailable, cfg.Addr, err)
+		return nil, fmt.Errorf("%w: %s: %v", ErrUnavailable, addr, err)
 	}
 	sess := session.New(tc, nil, session.Config{
 		RecvWindow:        local.StreamWindowBytes,
@@ -276,7 +323,7 @@ func (c *Client) connect(ctx context.Context) (*conn, error) {
 		ID:                ack.SessionID,
 	})
 	go func() { _ = sess.Run(context.Background()) }()
-	log := cfg.Logger.With("addr", cfg.Addr, "session", ack.SessionID)
+	log := cfg.Logger.With("addr", addr, "session", ack.SessionID)
 	log.Info("relayd connected", "subject", ack.Subject)
 	go func() {
 		select {
@@ -302,19 +349,89 @@ func (c *Client) connect(ctx context.Context) (*conn, error) {
 // Release (or Cancel) to abandon it.
 func (c *Client) Open(ctx context.Context, h Header) (*Stream, error) {
 	h.StreamID = 0
-	for attempt := 0; ; attempt++ {
-		cn, err := c.conn(ctx)
+	owner, scoped := ownerOf(h)
+	addr := c.cfg.Addr
+	if scoped {
+		addr = c.homeOf(owner)
+	}
+	retried, redirects := false, 0
+	for {
+		cn, err := c.conn(ctx, addr)
 		if err != nil {
+			if scoped && addr != c.cfg.Addr {
+				c.forget(owner, addr) // unreachable: ask the primary again next time
+			}
 			return nil, err
 		}
 		st, err := cn.sess.OpenStream(ctx, h)
 		if err == nil {
 			return newStream(st, false), nil
 		}
-		if attempt == 0 && ctx.Err() == nil && retryOnNewConn(err) {
+		if relay, ok := redirect(err); ok && scoped && redirects < maxRedirects && ctx.Err() == nil {
+			redirects++
+			addr = relay
+			c.learn(owner, relay)
+			continue
+		}
+		if !retried && ctx.Err() == nil && retryOnNewConn(err) {
+			retried = true
 			continue
 		}
 		return nil, mapErr(err)
+	}
+}
+
+// ownerOf returns the owner whose namespace an OPEN addresses, the key of
+// its home relay: the owner field, else the user acted for, else the
+// client itself (""). scoped is false for an OPEN that addresses no
+// user-owned service; any relay serves it.
+func ownerOf(h Header) (owner string, scoped bool) {
+	_, device := h.Extension(protocol.ExtDevice)
+	if !device && h.Target != protocol.RegistryTarget {
+		return "", false
+	}
+	if v, ok := h.Extension(protocol.ExtOwner); ok {
+		return string(v), true
+	}
+	if v, ok := h.Extension(protocol.ExtActAs); ok {
+		return string(v), true
+	}
+	return "", true
+}
+
+// homeOf returns the relay to try first for owner's services.
+func (c *Client) homeOf(owner string) string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if addr, ok := c.homes[owner]; ok {
+		return addr
+	}
+	return c.cfg.Addr
+}
+
+// learn remembers owner's home relay, as relayd named it.
+func (c *Client) learn(owner, addr string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if addr == c.cfg.Addr {
+		delete(c.homes, owner)
+		return
+	}
+	if _, ok := c.homes[owner]; !ok && len(c.homes) >= maxHomes {
+		for k := range c.homes { // forget one, at random
+			delete(c.homes, k)
+			break
+		}
+	}
+	c.homes[owner] = addr
+}
+
+// forget drops owner's home if it is still addr.
+func (c *Client) forget(owner, addr string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.homes[owner] == addr {
+		delete(c.homes, owner)
 	}
 }
 
@@ -364,7 +481,7 @@ func (c *Client) Call(ctx context.Context, h Header, payload []byte) ([]*Message
 // Ping checks that relayd answers on the current connection, dialing one
 // if needed.
 func (c *Client) Ping(ctx context.Context) error {
-	cn, err := c.conn(ctx)
+	cn, err := c.conn(ctx, c.cfg.Addr)
 	if err != nil {
 		return err
 	}
@@ -372,20 +489,20 @@ func (c *Client) Ping(ctx context.Context) error {
 }
 
 // Subject returns the identity relayd authenticated this client as, on
-// the current connection.
+// the current connection to Addr.
 func (c *Client) Subject() string { return c.helloAck().Subject }
 
-// SessionID returns relayd's ID for the current connection, which its
-// logs carry.
+// SessionID returns relayd's ID for the current connection to Addr,
+// which its logs carry.
 func (c *Client) SessionID() string { return c.helloAck().SessionID }
 
 func (c *Client) helloAck() protocol.HelloAck {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.cur == nil {
-		return protocol.HelloAck{}
+	if rc := c.relays[c.cfg.Addr]; rc != nil && rc.cur != nil {
+		return rc.cur.ack
 	}
-	return c.cur.ack
+	return protocol.HelloAck{}
 }
 
 // Close closes every connection. Streams still open end with an error
@@ -397,12 +514,17 @@ func (c *Client) Close() error {
 		return nil
 	}
 	c.closed = true
-	cur := c.cur
-	c.cur = nil
+	var open []*conn
+	for _, rc := range c.relays {
+		if rc.cur != nil {
+			open = append(open, rc.cur)
+			rc.cur = nil
+		}
+	}
 	c.mu.Unlock()
-	c.cancel() // aborts a dial in progress and the drain of retired connections
-	if cur != nil {
-		_ = cur.sess.Close()
+	c.cancel() // aborts dials in progress and the drain of retired connections
+	for _, cn := range open {
+		_ = cn.sess.Close()
 	}
 	return nil
 }

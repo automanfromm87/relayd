@@ -44,6 +44,21 @@ type Registry interface {
 	Register(sess *session.Session, names []string) (release func())
 }
 
+// Quotas bound what one identity may hold (docs/ingress-and-auth.md#quotas).
+// A user is a signed-token identity; any other identity is a subject.
+// Zero fields are unlimited.
+type Quotas struct {
+	// PerUser bounds a user's connections, across its devices.
+	PerUser int
+	// PerDevice bounds the connections of one device of a user.
+	PerDevice int
+	// RegistrationsPerUser bounds the names a user's connections register,
+	// counted per connection.
+	RegistrationsPerUser int
+	// PerSubject bounds the connections of any other identity.
+	PerSubject int
+}
+
 // Options configure the ingress server.
 type Options struct {
 	Authenticator auth.Authenticator
@@ -61,6 +76,19 @@ type Options struct {
 	// unlimited. Excess connections are closed before any TLS work.
 	MaxConns      int
 	MaxConnsPerIP int
+	// Quotas bound connections and registrations per identity, once it is
+	// authenticated: the handshake fails with connection_limit.
+	Quotas Quotas
+	// Recheck, when set, decides whether a session's credential still
+	// holds. Recheck() ends the sessions it refuses at once
+	// (credential_revoked), and every new session is checked once it is
+	// in place.
+	Recheck func(id auth.Identity) error
+	// Place, when set, decides whether a connection belongs on this relay:
+	// a protocol.ErrorInfo error (wrong_relay) names the relay it belongs
+	// on. The handshake refuses such a connection; Recheck() sends a live
+	// one there with GOAWAY.
+	Place         func(id auth.Identity, serve []string) error
 	ShutdownGrace time.Duration
 	// Server names the server software in HELLO_ACK.
 	Server  string
@@ -76,9 +104,67 @@ type Server struct {
 	warn     *logging.Sampler
 
 	mu       sync.Mutex
-	sessions map[*session.Session]struct{}
+	sessions map[*session.Session]*live
 	perIP    map[string]int
 	active   int
+	users    map[string]*usage // signed-token users
+	devices  map[string]int    // user and device
+	subjects map[string]int    // other identities
+}
+
+// usage is what one user holds.
+type usage struct{ conns, names int }
+
+// live is a running session, which the server may end before its client
+// does: its credential expired or was revoked, or its owner lives on
+// another relay now.
+type live struct {
+	sess  *session.Session
+	id    auth.Identity
+	serve []string
+	log   *slog.Logger
+
+	mu      sync.Mutex
+	release func() // drops the session's registrations
+	ended   bool
+}
+
+// registered records how to drop the session's registrations; if the
+// session already ended, they are dropped at once.
+func (l *live) registered(release func()) {
+	l.mu.Lock()
+	ended := l.ended
+	if !ended {
+		l.release = release
+	}
+	l.mu.Unlock()
+	if ended {
+		release()
+	}
+}
+
+// end drops the session's registrations, so that no new stream reaches
+// it, and drains it with info: the client gets GOAWAY, its open streams
+// get grace, and the rest are reset. It reports false if the session was
+// already ending.
+func (l *live) end(info protocol.ErrorInfo, grace time.Duration) bool {
+	l.mu.Lock()
+	if l.ended {
+		l.mu.Unlock()
+		return false
+	}
+	l.ended = true
+	release := l.release
+	l.mu.Unlock()
+	if release != nil {
+		release()
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), grace)
+		defer cancel()
+		l.sess.Drain(ctx, info)
+	}()
+	return true
 }
 
 // New creates an ingress Server.
@@ -93,7 +179,119 @@ func New(opts Options) *Server {
 		opts.ShutdownGrace = 30 * time.Second
 	}
 	suppressed := opts.Metrics.LogsSuppressed.With("ingress")
-	return &Server{opts: opts, sessions: map[*session.Session]struct{}{}, perIP: map[string]int{}, warn: logging.NewSampler(20, time.Second, suppressed.Inc)}
+	return &Server{opts: opts, sessions: map[*session.Session]*live{}, perIP: map[string]int{},
+		users: map[string]*usage{}, devices: map[string]int{}, subjects: map[string]int{},
+		warn: logging.NewSampler(20, time.Second, suppressed.Inc)}
+}
+
+// reserve takes id's share of the quotas for a connection that registers
+// serve, or refuses it with connection_limit. The returned release gives
+// it back.
+func (s *Server) reserve(id auth.Identity, serve []string) (func(), error) {
+	q := s.opts.Quotas
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if id.Source != auth.SourceSigned {
+		if q.PerSubject <= 0 {
+			return nil, nil
+		}
+		if n := s.subjects[id.Subject]; n >= q.PerSubject {
+			return nil, protocol.Errorf(protocol.CodeConnectionLimit, "%q has %d connections, the most allowed per subject", id.Subject, n)
+		}
+		s.subjects[id.Subject]++
+		return sync.OnceFunc(func() {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			if s.subjects[id.Subject]--; s.subjects[id.Subject] <= 0 {
+				delete(s.subjects, id.Subject)
+			}
+		}), nil
+	}
+	u := s.users[id.Subject]
+	if u == nil {
+		u = &usage{}
+	}
+	device := id.Subject + "\x00" + id.Device
+	switch {
+	case q.PerUser > 0 && u.conns >= q.PerUser:
+		return nil, protocol.Errorf(protocol.CodeConnectionLimit, "%q has %d connections, the most allowed per user", id.Subject, u.conns)
+	case id.Device != "" && q.PerDevice > 0 && s.devices[device] >= q.PerDevice:
+		return nil, protocol.Errorf(protocol.CodeConnectionLimit, "device %q of %q has %d connections, the most allowed per device", id.Device, id.Subject, s.devices[device])
+	case q.RegistrationsPerUser > 0 && u.names+len(serve) > q.RegistrationsPerUser:
+		return nil, protocol.Errorf(protocol.CodeConnectionLimit, "%q has %d names registered; %d more would pass the %d allowed per user", id.Subject, u.names, len(serve), q.RegistrationsPerUser)
+	}
+	u.conns++
+	u.names += len(serve)
+	s.users[id.Subject] = u
+	if id.Device != "" {
+		s.devices[device]++
+	}
+	return sync.OnceFunc(func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		u.conns--
+		u.names -= len(serve)
+		if u.conns <= 0 {
+			delete(s.users, id.Subject)
+		}
+		if id.Device != "" {
+			if s.devices[device]--; s.devices[device] <= 0 {
+				delete(s.devices, device)
+			}
+		}
+	}), nil
+}
+
+// Recheck applies Options.Recheck and Options.Place to every live
+// session, after a reload: a session whose credential no longer holds
+// ends at once, and one that belongs on another relay is sent there. It
+// returns how many of each it ended.
+func (s *Server) Recheck() (revoked, moved int) {
+	s.mu.Lock()
+	lives := make([]*live, 0, len(s.sessions))
+	for _, l := range s.sessions {
+		lives = append(lives, l)
+	}
+	s.mu.Unlock()
+	for _, l := range lives {
+		switch s.check(l) {
+		case protocol.CodeCredentialRevoked:
+			revoked++
+		case protocol.CodeWrongRelay:
+			moved++
+		}
+	}
+	return revoked, moved
+}
+
+// check ends l when its credential no longer holds (credential_revoked,
+// at once: a revoked credential gets no grace) or when it belongs on
+// another relay (wrong_relay, with the shutdown grace for its streams).
+// It returns the code it ended l with, or "".
+func (s *Server) check(l *live) string {
+	if s.opts.Recheck != nil {
+		if err := s.opts.Recheck(l.id); err != nil {
+			if l.end(protocol.NewErrorInfo(protocol.CodeCredentialRevoked, "credential revoked"), 0) {
+				s.opts.Metrics.SessionsEvicted.With("credential_revoked").Inc()
+				l.log.Warn("credential revoked; closing the session", "err", err)
+			}
+			return protocol.CodeCredentialRevoked
+		}
+	}
+	if s.opts.Place != nil {
+		if err := s.opts.Place(l.id, l.serve); err != nil {
+			var info protocol.ErrorInfo
+			if !errors.As(err, &info) {
+				info = protocol.NewErrorInfo(protocol.CodeWrongRelay, err.Error())
+			}
+			if l.end(info.Compact(), s.opts.ShutdownGrace) {
+				s.opts.Metrics.SessionsEvicted.With("wrong_relay").Inc()
+				l.log.Info("owner moved to another relay; sending the session there", "relay", info.Relay)
+			}
+			return protocol.CodeWrongRelay
+		}
+	}
+	return ""
 }
 
 // Draining reports whether shutdown has started.
@@ -205,6 +403,14 @@ func (s *Server) handleConn(conn transport.Conn, ip string) {
 	if s.opts.Registry != nil {
 		authorizeServe = s.opts.Registry.Authorize
 	}
+	admit := func(id auth.Identity, serve []string) (func(), error) {
+		if s.opts.Place != nil {
+			if err := s.opts.Place(id, serve); err != nil {
+				return nil, err
+			}
+		}
+		return s.reserve(id, serve)
+	}
 	res, err := handshake.Server(context.Background(), conn, handshake.ServerOptions{
 		Authenticator: s.opts.Authenticator,
 		Timeout:       s.opts.HandshakeTimeout,
@@ -212,6 +418,7 @@ func (s *Server) handleConn(conn transport.Conn, ip string) {
 		Server:        s.opts.Server,
 		SessionID:     sid,
 		Serve:         authorizeServe,
+		Admit:         admit,
 	})
 	if err != nil {
 		reason := handshake.ReasonProtocol
@@ -223,6 +430,7 @@ func (s *Server) handleConn(conn transport.Conn, ip string) {
 		s.logWarn("handshake failed", "remote", conn.RemoteAddr().String(), "reason", reason, "err", err)
 		return
 	}
+	defer res.Release()
 	cfg := s.opts.Session
 	cfg.PeerMaxStreams = res.Peer.MaxStreams
 	cfg.PeerWindow = res.Peer.StreamWindowBytes
@@ -248,31 +456,34 @@ func (s *Server) handleConn(conn transport.Conn, ip string) {
 		cancel()
 		return
 	}
-	s.sessions[sess] = struct{}{}
+	log := s.opts.Logger.With("session", sid, "remote", conn.RemoteAddr().String(), "subject", res.Identity.Subject)
+	l := &live{sess: sess, id: res.Identity, serve: res.Serve, log: log}
+	s.sessions[sess] = l
 	s.mu.Unlock()
 	start := time.Now()
-	log := s.opts.Logger.With("session", sid, "remote", conn.RemoteAddr().String(), "subject", res.Identity.Subject)
 	args := []any{"auth", res.Identity.Source, "agent", res.Agent}
 	if d := res.Identity.Device; d != "" {
 		args = append(args, "device", d)
 	}
-	release := func() {}
 	if service {
 		args = append(args, "serve", res.Serve)
-		release = s.opts.Registry.Register(sess, res.Serve)
+		release := s.opts.Registry.Register(sess, res.Serve)
 		defer release()
+		l.registered(release)
 	}
 	log.Info("session started", args...)
+	// A reload may have changed the credentials or the cluster while this
+	// handshake ran: it either sees this session or ran before this check.
+	s.check(l)
 	if exp := res.Identity.Expires; !exp.IsZero() {
 		// A session lives no longer than its credential: a short-lived
 		// token really bounds what a stolen one allows. The connection
 		// gets no new streams, and its open ones get the shutdown grace.
 		timer := time.AfterFunc(time.Until(exp), func() {
-			log.Info("credential expired; draining the session", "expired_at", exp.UTC().Format(time.RFC3339))
-			release()
-			ctx, cancel := context.WithTimeout(context.Background(), s.opts.ShutdownGrace)
-			defer cancel()
-			sess.Drain(ctx, protocol.NewErrorInfo(protocol.CodeCredentialExpired, "credential expired"))
+			if l.end(protocol.NewErrorInfo(protocol.CodeCredentialExpired, "credential expired"), s.opts.ShutdownGrace) {
+				s.opts.Metrics.SessionsEvicted.With("credential_expired").Inc()
+				log.Info("credential expired; draining the session", "expired_at", exp.UTC().Format(time.RFC3339))
+			}
 		})
 		defer timer.Stop()
 	}
@@ -298,6 +509,8 @@ func (s *Server) drainAll() {
 		sessions = append(sessions, sess)
 	}
 	s.mu.Unlock()
+	// A session already ending keeps the GOAWAY it got (GoAway sends one
+	// only); this drain bounds its wait by the shutdown grace.
 	if len(sessions) > 0 {
 		s.opts.Logger.Info("draining sessions", "sessions", len(sessions), "grace", s.opts.ShutdownGrace.String())
 	}

@@ -4,18 +4,19 @@
 
 ```text
 cmd/apps/relayd      main: flags, signals, logging; everything else is internal/app
-cmd/apps/echo        test peer on the public SDK: server | http-server | register | client | ping | bench
+cmd/apps/echo        test peer on the public SDK: server | http-server | register | client | ping | bench | devices | token
 sdk                      public Go SDK for clients and targets       docs/sdk.md
 internal/protocol    L4  wire format, envelope, error model          docs/protocol.md
 internal/transport       framed connections                          docs/transport.md
 internal/session     L5  streams, flow control, keepalive, drain     docs/session.md
 internal/handshake   L6  HELLO / HELLO_ACK                           docs/ingress-and-auth.md
-internal/auth        L6  identities, token store, mTLS identity
-internal/ingress     L6  accept loop, admission, drain
+internal/auth        L6  identities, tokens, signed tokens, revocations
+internal/ingress     L6  accept loop, admission, quotas, rechecks, drain
 internal/httpedge    L6  HTTP edge: routes, requests as streams      docs/edges.md
 internal/routing     L3  policy, per-message authorization, buckets  docs/routing.md
 internal/relay       L2  per-stream pipeline and forwarding          docs/relay.md
 internal/egress      L1  upstream pool, breaker; HTTP and registered targets  docs/egress.md
+internal/cluster         members and each user's home relay          docs/operations.md
 internal/httpmap         HTTP mapping shared by both HTTP adapters
 internal/config          configuration, TLS (incl. reloadable certs) docs/configuration.md
 internal/yaml            YAML subset to JSON, no dependencies
@@ -68,6 +69,7 @@ docs/                    design documents
 | edges | `internal/app/edges_test.go`, `internal/egress/http_test.go`, `internal/httpmap`, `internal/yaml` | the HTTP edge and HTTP targets end to end, answer framing, header rules, the YAML subset (see [edges.md](edges.md#tests)) |
 | registration | `internal/app/registration_test.go`, `internal/egress/registered_test.go`, `handshake.TestHandshakeServe`, `routing.TestPolicyRegistration`, `config.TestRegistrationValidation` | services registering over their own connection with `sdk.Register`: refusals, load sharing, graceful stop, revocation on reload, re-registration after a restart and on GOAWAY, serve-only connections, bounded labels (see [sdk.md](sdk.md#tests)) |
 | users' devices | `internal/app/owned_test.go`, `auth.TestSignedTokens`, `auth.TestParseJWKS`, `auth.TestVerifier`, `routing.TestPolicyDelegation`, `routing.TestPolicyServeNeedsADeviceForUsers`, `config.TestIssuerAndDelegationValidation`, `config.TestMayMatchUnder` | signed tokens (algorithms, claims, keys, refusals), devices registering per owner, listing, delegation, shares, isolation of users with the same device ID, rate limits per user, a session ending with its token, `Register` refreshing its token early (see [routing.md](routing.md#user-owned-services)) |
+| quotas, revocation, several relays | `internal/app/quota_test.go`, `revoke_test.go`, `cluster_test.go`, `auth.TestRevocations`, `auth.TestVerifierRecheck`, `ingress.TestNewSessionsAreRechecked`, `handshake.TestHandshakeAdmit`, `cluster.TestHomes` | connection and registration quotas; a reload ending revoked sessions, by device, `issued_before`, a removed key or a removed static token; four relays where devices and the platform reach each user's home, and a joining member takes its users |
 | smoke | `scripts/smoke.sh` | real binaries, mTLS on both legs |
 
 ### Regression tests
@@ -184,7 +186,9 @@ regression inputs.
      and the share shows in relayd's log;
    - the device's token cannot open streams, and alice's `local-echo`
      is not the global name (the HTTP route still answers 503);
-   - once the device stops, alice's listing is empty.
+   - a revocation of the laptop, added to the config and applied with
+     SIGHUP, ends its session at once; its token is refused from then
+     on, and alice's listing is empty.
 8. Reloads on SIGHUP: a route moves and a header rule changes, with no
    restart.
 9. Checks the metrics.

@@ -103,6 +103,9 @@ func HTTPHeader(h Header) http.Header {
 const (
 	CodeUnauthorized      = protocol.CodeUnauthorized
 	CodeCredentialExpired = protocol.CodeCredentialExpired
+	CodeCredentialRevoked = protocol.CodeCredentialRevoked
+	CodeConnectionLimit   = protocol.CodeConnectionLimit
+	CodeWrongRelay        = protocol.CodeWrongRelay
 	CodeForbidden         = protocol.CodeForbidden
 	CodeRateLimited       = protocol.CodeRateLimited
 	CodeUnknownTarget     = protocol.CodeUnknownTarget
@@ -135,6 +138,9 @@ type Error struct {
 	// finding the refusal in its logs. A stream that was opened has
 	// Stream.TraceID instead.
 	TraceID string
+	// Relay, with CodeWrongRelay, is the address of the relay that serves
+	// the request. Client and Register follow it on their own.
+	Relay string
 }
 
 func (e *Error) Error() string {
@@ -176,8 +182,26 @@ func Retryable(err error) bool {
 }
 
 func infoError(info protocol.ErrorInfo, remote bool) *Error {
-	return &Error{Code: info.Code, Message: info.Message, Retryable: info.Retryable, Remote: remote}
+	return &Error{Code: info.Code, Message: info.Message, Retryable: info.Retryable, Remote: remote, Relay: info.Relay}
 }
+
+// redirect returns the relay an error sends the client to, if any.
+func redirect(err error) (string, bool) {
+	var e *Error
+	if errors.As(err, &e) && e.Code == CodeWrongRelay && e.Relay != "" {
+		return e.Relay, true
+	}
+	var oe *session.OpenError
+	if errors.As(err, &oe) && oe.Info.Code == protocol.CodeWrongRelay && oe.Info.Relay != "" {
+		return oe.Info.Relay, true
+	}
+	return "", false
+}
+
+// maxRedirects bounds how many relays one open or one registration
+// follows in a row, in case relays disagree on the membership for a
+// moment.
+const maxRedirects = 2
 
 // mapErr translates the implementation's errors into the SDK's public ones.
 func mapErr(err error) error {

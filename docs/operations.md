@@ -96,7 +96,7 @@ already holds ([ingress-and-auth.md](ingress-and-auth.md#signed-tokens)).
 
 | Outcome | Signal |
 |---|---|
-| applied | `relayd_config_reloads_total{result="ok"}`, log `config reloaded` with `tokens`, `issuers` |
+| applied | `relayd_config_reloads_total{result="ok"}`, log `config reloaded` with `tokens`, `issuers`, `revocations`, `cluster_members`, `sessions_revoked`, `sessions_moved` |
 | file invalid; the old configuration keeps running | `result="error"`, log `config reload failed` |
 | some changes need a restart | log warning listing the fields |
 | HTTP target rules replaced | log `http target settings reloaded` with `target`, `fields` |
@@ -144,14 +144,80 @@ keys, in each issuer's `keys_file`
 - **Rotation.** Add the new public key to the key set and reload; sign
   with it; once every token signed with the old key has expired (at most
   `max_lifetime_seconds`), remove the old key and reload again.
-- **A leaked key.** Remove it from the key set and reload: new
-  handshakes with tokens it signed fail at once. Sessions it already
-  authenticated end when their tokens expire, within
-  `max_lifetime_seconds`; to end them sooner, restart relayd, and the
-  devices sign in again with tokens from the new key.
-- **Cutting off one user or device.** Stop issuing it tokens; its
-  session ends with its last token. There is no deny list yet
-  (D10 in [decisions.md](decisions.md)).
+- **A leaked key.** Put a new key in the key set, without the leaked
+  one, and reload every relay. Handshakes with tokens the leaked key
+  signed fail from then on, and the sessions they authenticated end at
+  the reload (GOAWAY `credential_revoked`). Devices whose `TokenSource`
+  fetches tokens signed with the new key sign in again at once.
+- **Cutting off one user or device, or one leaked token.** Add a
+  revocation (`auth.revoked`, or a line in `auth.revoked_file`) on every
+  relay and reload: by subject, by subject and device, or by
+  `issued_before` the incident, so that the device signs in again with
+  a fresh token ([ingress-and-auth.md](ingress-and-auth.md#revocation)).
+  The sessions it matches end at the reload.
+
+## Several relays
+
+One relay serves any number of clients and global services. A platform
+whose users run services on their devices can spread the users over
+several relays: each user has a **home relay**, where the user's
+devices register and where the platform's calls for that user are
+served (D14 in [decisions.md](decisions.md)).
+
+```yaml
+cluster:
+  self: relayd-7            # default: the host name, the pod name in a StatefulSet
+  members:                  # every relay, this one included: the same list everywhere
+  - {id: relayd-0, addr: relayd-0.relay.example.com:9000}
+  - {id: relayd-1, addr: relayd-1.relay.example.com:9000}
+  # ...
+```
+
+- **Homes.** A user's home is the member with the highest rendezvous
+  hash of (member ID, user), the same on every relay. Users spread
+  evenly over the members (`internal/cluster`, `TestHomes`).
+- **Devices.** A device may connect to any relay, for example through a
+  load balancer. Any relay but its user's home refuses its registration
+  with `wrong_relay`, naming the home's `addr`. `sdk.Register` connects
+  there and keeps using it; if the home cannot be reached, it asks the
+  load balancer's address again.
+- **The platform.** It may open its streams on any relay too. A listing
+  or an OPEN for a user's services away from the user's home is refused
+  with `wrong_relay`. The SDK's `Client` opens the stream on the home,
+  over a connection of its own to that relay, and remembers the home
+  for the user's next streams. Global targets are served wherever a
+  stream arrives.
+- **Membership changes.** Change `members` on every relay and reload.
+  Only the users of members that joined or left move, about 1/N. The old
+  home sends each moved device GOAWAY `wrong_relay` naming the new home
+  (its open streams get the shutdown grace), and the device registers
+  there, new connection first. The platform's next call to the old home
+  is redirected. A relay that has not reloaded yet may send a client
+  back; clients follow at most two redirects in a row, then retry later.
+- **Addresses and certificates.** Every member's `addr` must be
+  reachable by devices and by the platform, not only the load balancer.
+  Each relay's certificate must name its own host; a wildcard such as
+  `*.relay.example.com` covers them all. The SDK verifies each relay by
+  its host, unless `TLS.ServerName` pins one name for all of them.
+- **A relay down.** Its users' services are unavailable until it comes
+  back: their devices keep trying, and calls fail as unavailable
+  (retryable). A StatefulSet restarts the pod under the same name, so
+  the same users come back to it. To move them away for good, remove the
+  member and reload everywhere.
+- **Global registrations stay per relay.** A service registering a
+  global name is registered on the relay it reached; register it with
+  every relay.
+- **Kubernetes.** A StatefulSet gives each pod a stable name (the
+  default `self`) and, with a headless Service, a DNS name for `addr`
+  inside the cluster; one LoadBalancer Service or NodePort per pod makes
+  each reachable from outside. The example in `deploy/k8s/` is a
+  Deployment for clients and global services.
+
+Signals: `wrong_relay` in `relayd_handshake_failures_total{reason}` and
+`relayd_streams_total{result}`, mostly first contacts;
+`relayd_sessions_evicted_total{reason="wrong_relay"}`, devices moved by a
+membership change; and the log `owner moved to another relay; sending
+the session there`.
 
 ## Admin endpoints
 
@@ -172,7 +238,8 @@ or host.
 | `relayd_build_info` | gauge | `version`, `goversion` | always 1 |
 | `relayd_connections_active` | gauge | | admitted client connections |
 | `relayd_connections_total` | counter | `result` = `accepted`, `rejected_limit`, `rejected_ip_limit` | admission decisions |
-| `relayd_handshake_failures_total` | counter | `reason` = `tls`, `timeout`, `version`, `protocol`, `unauthorized`, `forbidden` (a refused registration), `closed` | failed client handshakes |
+| `relayd_handshake_failures_total` | counter | `reason` = `tls`, `timeout`, `version`, `protocol`, `unauthorized`, `forbidden` (a refused registration), `closed`, `connection_limit` (a quota), `wrong_relay` (a device sent to its home relay) | failed client handshakes |
+| `relayd_sessions_evicted_total` | counter | `reason` = `credential_expired`, `credential_revoked`, `wrong_relay` | sessions relayd ended before the client did |
 | `relayd_accept_errors_total` | counter | | transient accept errors (e.g. `EMFILE`) |
 | `relayd_streams_active` | gauge | `target` | streams being forwarded |
 | `relayd_streams_total` | counter | `target`, `method`, `result` | finished streams by outcome (see [relay.md](relay.md#observability)) |
@@ -225,10 +292,12 @@ their fields and the rate limits are described in
 
 | Message | Level | Key fields |
 |---|---|---|
-| `relayd listening` | info | `addr`, `version`, `tls`, `egress_tls`, `targets`, `registration_rules`, `admin`, `dev_mode`, `tracing`, `http` (the HTTP edge's address) |
+| `relayd listening` | info | `addr`, `version`, `tls`, `egress_tls`, `targets`, `registration_rules`, `admin`, `dev_mode`, `tracing`, `http` (the HTTP edge's address); `cluster_self`, `cluster_members` with a cluster |
 | `session started` / `session ended` | info | `session`, `remote`, `subject`, `auth` (`mtls`, `token`, `signed_token`, `anonymous`), `agent`, `device` (a user's device), `serve` (the names a service registered) / `duration_ms`, `reason` |
 | `service registered`, `service unregistered` | info | `target`, `session`, `instances` (left after the change); `owner`, `device` for a user's device |
 | `credential expired; draining the session` | info | `session`, `remote`, `subject`, `expired_at`: a signed token expired, and its session drains with `credential_expired` |
+| `credential revoked; closing the session` | warn | `session`, `remote`, `subject`, `err` (the revocation, or the token, issuer or key that is gone): a reload ended the session |
+| `owner moved to another relay; sending the session there` | info | `session`, `remote`, `subject`, `relay`: a membership change moved a device's user |
 | `service registration revoked` | warn | `session`, `subject`, `remote` |
 | `stream rejected` | info | `trace_id`, `session`, `stream`, `subject`, `target`, `method`, `result`, `code`, `err`; `act_as`, `owner`, `device`, `share` when set; sampled at 20/s |
 | `stream closed` | info | the above plus `span_id`, `agent_id`, `upstream_stream`, `endpoint`, `duration_ms`, `open_ms`, `ttfb_ms`, `msgs_up`, `msgs_down`, `bytes_up`, `bytes_down`; `http_status`; `edge`, `remote` for HTTP edge streams; `devices` for a listing |
@@ -289,6 +358,10 @@ their fields and the rate limits are described in
 |---|---|---|
 | clients get `unauthorized` | wrong or missing token, or a digest typo in `auth.tokens` | `relayd_handshake_failures_total{reason="unauthorized"}`, `handshake failed` logs |
 | devices get `unauthorized` | the signed token expired, or lives longer than `max_lifetime_seconds`; its `iss`, `aud` or `kid` matches no configured issuer, audience or key; clocks more than 60 s apart | the `err` of `handshake failed`, which says which check failed |
+| devices or clients get `connection_limit` | the identity is at a quota: connections per user, per device or per subject, or names per user | `relayd_handshake_failures_total{reason="connection_limit"}`; the `err` of `handshake failed` names the quota ([ingress-and-auth.md](ingress-and-auth.md#quotas)) |
+| a device or client is disconnected right after a reload | a revocation matches it, or its token, issuer or signing key was removed | `credential revoked; closing the session` with `err` |
+| `wrong_relay` keeps coming back, or a device moves back and forth | relays disagree on `cluster.members` (a reload missing somewhere), or a member's `addr` is wrong | `cluster_members` in each relay's `config reloaded`; `relayd_streams_total{result="wrong_relay"}` ([Several relays](#several-relays)) |
+| all of one user's devices are unavailable, other users' fine | their home relay is down, or unreachable at its `addr` | the home named in the `wrong_relay` refusals; that relay's health |
 | devices drop their connection every hour or so | expected: a session ends with its token (`credential expired; draining the session`). Without a `TokenSource`, the SDK reconnects with the same, expired token and is refused | give the SDK a `TokenSource` ([sdk.md](sdk.md#short-lived-tokens)) |
 | TLS failures | the client trusts the wrong CA, relayd's certificate lacks the name the client checks, or, under `require_client_cert`, the client sent no certificate or one the CA did not sign | `reason="tls"`; the client's verification error or TLS alert |
 | `forbidden` | allow-lists or ACL; or a message changed `target`/`agent_id`, or used an unlisted method | `stream rejected` / `stream closed` with `result=forbidden*` |
@@ -297,7 +370,7 @@ their fields and the rate limits are described in
 | `target_busy` | every upstream connection is at the target's stream limit | `relayd_egress_connections`; raise `max_conns` or target capacity |
 | `target_unavailable` | dial or handshake failures, breaker open, or connection loss; for a registered name, no service is registered right now; for a user's service, the device is offline or has not registered the name | `relayd_target_up`, `relayd_egress_dials_total{result="error"}`, `upstream dial failed` logs; `service registered` / `service unregistered`; the owner's listing (`relayd.registry`) |
 | a service cannot register: `forbidden` | no registration rule matches its subject and the name, the name is a configured target, or a reload revoked it; a user's token names no device | `relayd_handshake_failures_total{reason="forbidden"}`, `handshake failed` logs, `registration` rules |
-| callers reach a registered service through one replica but not another | registrations are per relay: the service registered only with the replica its connection reached | register with every replica ([decisions.md](decisions.md), D14) |
+| callers reach a registered service through one replica but not another | global registrations are per relay: the service registered only with the replica its connection reached | register with every replica ([decisions.md](decisions.md), D14); users' devices instead go to their home relay ([Several relays](#several-relays)) |
 | `resource_exhausted` | buffer budget full: consumers slower than producers | `relayd_buffered_bytes`; lower windows or raise the budget |
 | connections closed with `keepalive: PING not answered` | network black hole, or a peer that does not answer PING | the peer's implementation, middleboxes |
 | slow-reader connections closed | `write_seconds` without 64 KiB of progress | the client's link; raise `write_seconds` |

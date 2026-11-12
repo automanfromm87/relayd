@@ -447,6 +447,17 @@ func TestIssuerAndDelegationValidation(t *testing.T) {
 		"a token under a prefix": {func(c *Config) {
 			c.Auth.Tokens = append(c.Auth.Tokens, auth.TokenEntry{Subject: "user:admin", SHA256: auth.HashToken("x")})
 		}, "a signed token could claim it"},
+		"a revocation without a subject": {func(c *Config) { c.Auth.Revoked = []RevocationEntry{{Device: "laptop"}} }, "auth.revoked: revocation 0: subject is required"},
+		"a revocation with a bad time": {func(c *Config) {
+			c.Auth.Revoked = []RevocationEntry{{Subject: "user:a", IssuedBefore: "yesterday"}}
+		}, "issued_before must be an RFC 3339 time"},
+		"one connection per device": {func(c *Config) { c.Limits.MaxConnectionsPerDevice = 1 }, "at least 2"},
+		"self not a member": {func(c *Config) {
+			c.Cluster = &ClusterConfig{Self: "r9", Members: []ClusterMember{{ID: "r0", Addr: "relay-0:9000"}}}
+		}, `self "r9" is not a member`},
+		"a member without a port": {func(c *Config) {
+			c.Cluster = &ClusterConfig{Self: "r0", Members: []ClusterMember{{ID: "r0", Addr: "relay-0"}}}
+		}, "not host:port"},
 		"overlapping prefixes": {func(c *Config) {
 			c.Auth.Issuers = append(c.Auth.Issuers, c.Auth.Issuers[0])
 			c.Auth.Issuers[1].Issuer, c.Auth.Issuers[1].SubjectPrefix = "https://other.test", "user:eu:"
@@ -460,6 +471,31 @@ func TestIssuerAndDelegationValidation(t *testing.T) {
 		if err := c.Validate(); err == nil || !strings.Contains(err.Error(), tc.msg) {
 			t.Errorf("%s: got %v, want an error containing %q", name, err, tc.msg)
 		}
+	}
+
+	// Revocations from a file, appended to the inline ones; the cluster's
+	// self defaults to the host name.
+	revoked := write(t, dir, "revoked.yaml", "- {subject: \"user:a\", device: laptop}\n- {subject: \"user:b\", issued_before: \"2026-11-12T10:00:00Z\"}\n")
+	withFile := base()
+	withFile.Auth.Revoked = []RevocationEntry{{Subject: "agent-x"}}
+	withFile.Auth.RevokedFile = revoked
+	host, _ := os.Hostname()
+	withFile.Cluster = &ClusterConfig{Members: []ClusterMember{{ID: host, Addr: "relay-0:9000"}, {ID: "other", Addr: "relay-1:9000"}}}
+	if err := withFile.Resolve(); err != nil {
+		t.Fatal(err)
+	}
+	if err := withFile.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	if r, err := withFile.Revocations(); err != nil || r.Len() != 3 {
+		t.Fatalf("revocations: %v %v", r.Len(), err)
+	}
+	if m, err := withFile.ClusterMembership(); err != nil || m.Self().ID != host || m.Len() != 2 {
+		t.Fatalf("membership: %v %v", m, err)
+	}
+	withFile.Auth.RevokedFile = write(t, dir, "bad.yaml", "- {subject: a, unknown: 1}\n")
+	if err := withFile.Resolve(); err == nil || !strings.Contains(err.Error(), "auth.revoked_file") {
+		t.Fatalf("an unknown field in the revocations file: %v", err)
 	}
 
 	prod := base()

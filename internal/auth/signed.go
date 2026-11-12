@@ -121,6 +121,7 @@ type jwtClaims struct {
 	Aud    audience     `json:"aud"`
 	Exp    *numericDate `json:"exp"`
 	Nbf    *numericDate `json:"nbf"`
+	Iat    *numericDate `json:"iat"`
 	Device string       `json:"device"`
 }
 
@@ -184,7 +185,7 @@ func (s *Issuers) Verify(token string, now time.Time) (Identity, error) {
 	if is == nil {
 		return Identity{}, fmt.Errorf("signed token: unknown issuer %q", claims.Iss)
 	}
-	key, err := is.key(hdr.Kid)
+	kid, key, err := is.key(hdr.Kid)
 	if err != nil {
 		return Identity{}, err
 	}
@@ -208,10 +209,38 @@ func (s *Issuers) Verify(token string, now time.Time) (Identity, error) {
 		return Identity{}, fmt.Errorf("signed token: expires in %s, more than the issuer's maximum of %s", claims.Exp.Sub(now).Round(time.Second), is.MaxLifetime)
 	}
 	subject := is.SubjectPrefix + claims.Sub
+	var issued time.Time
+	if claims.Iat != nil {
+		issued = claims.Iat.Time
+	}
 	// Expires is when relayd stops accepting the token: exp, plus the skew
 	// the check above allows.
 	return Identity{Subject: subject, Source: SourceSigned, TokenSubject: subject, Device: claims.Device,
-		Expires: claims.Exp.Add(MaxClockSkew)}, nil
+		Expires: claims.Exp.Add(MaxClockSkew), Issued: issued,
+		Credential: signedCredential + is.Issuer + "\x00" + kid}, nil
+}
+
+// signedCredential prefixes a signed token's issuer and key ID in
+// Identity.Credential.
+const signedCredential = "signed:"
+
+// Has reports whether the issuer and key that signed a token
+// (Identity.Credential of a signed token) are still configured.
+func (s *Issuers) Has(credential string) bool {
+	rest, ok := strings.CutPrefix(credential, signedCredential)
+	if !ok || s == nil {
+		return false
+	}
+	iss, kid, ok := strings.Cut(rest, "\x00")
+	if !ok {
+		return false
+	}
+	is := s.byIss[iss]
+	if is == nil {
+		return false
+	}
+	_, found := is.Keys[kid]
+	return found
 }
 
 func decodePart(part string, v any) error {
@@ -236,20 +265,21 @@ func containsString(list []string, s string) bool {
 }
 
 // key returns the key with ID kid; without a kid, the issuer's only key.
-func (is *Issuer) key(kid string) (crypto.PublicKey, error) {
+// It also returns the key's ID.
+func (is *Issuer) key(kid string) (string, crypto.PublicKey, error) {
 	if kid == "" {
 		if len(is.Keys) == 1 {
-			for _, k := range is.Keys {
-				return k, nil
+			for id, k := range is.Keys {
+				return id, k, nil
 			}
 		}
-		return nil, fmt.Errorf("signed token: no kid, and issuer %q has %d keys", is.Issuer, len(is.Keys))
+		return "", nil, fmt.Errorf("signed token: no kid, and issuer %q has %d keys", is.Issuer, len(is.Keys))
 	}
 	k, ok := is.Keys[kid]
 	if !ok {
-		return nil, fmt.Errorf("signed token: issuer %q has no key %q", is.Issuer, kid)
+		return "", nil, fmt.Errorf("signed token: issuer %q has no key %q", is.Issuer, kid)
 	}
-	return k, nil
+	return kid, k, nil
 }
 
 // verifySignature checks sig over input. The algorithm must match the
@@ -362,13 +392,52 @@ func LoadJWKS(path string) (map[string]crypto.PublicKey, error) {
 }
 
 // Verifier authenticates bearer credentials of both kinds: hashed static
-// tokens (TokenStore) and tokens signed by a configured issuer. Both
-// reload: Tokens.Replace and SetIssuers swap their whole set.
+// tokens (TokenStore) and tokens signed by a configured issuer, and
+// refuses revoked ones. All reload: Tokens.Replace, SetIssuers and
+// SetRevocations swap their whole set.
 type Verifier struct {
 	Tokens  *TokenStore
 	issuers atomic.Pointer[Issuers]
+	revoked atomic.Pointer[Revocations]
 	// Now is the clock for signed tokens; nil means time.Now.
 	Now func() time.Time
+}
+
+// SetRevocations replaces the revocations.
+func (v *Verifier) SetRevocations(r *Revocations) { v.revoked.Store(r) }
+
+// Revocations returns the revocations in force.
+func (v *Verifier) Revocations() *Revocations { return v.revoked.Load() }
+
+// Revoked refuses an identity that a revocation matches, with an error
+// wrapping ErrUnauthorized.
+func (v *Verifier) Revoked(id Identity) error {
+	if r, ok := v.revoked.Load().Match(id); ok {
+		return fmt.Errorf("%w: credential revoked (%s)", ErrUnauthorized, r)
+	}
+	return nil
+}
+
+// Recheck decides whether a session authenticated earlier as id may go
+// on under the credentials in force now: its credential is not revoked,
+// and the static token, or the issuer and key of the signed token, that
+// authenticated it is still configured. A certificate identity without
+// a token is only checked against the revocations.
+func (v *Verifier) Recheck(id Identity) error {
+	if err := v.Revoked(id); err != nil {
+		return err
+	}
+	switch {
+	case strings.HasPrefix(id.Credential, staticCredential):
+		if v.Tokens == nil || !v.Tokens.Has(id.Credential, id.TokenSubject) {
+			return fmt.Errorf("%w: its token is no longer configured", ErrUnauthorized)
+		}
+	case strings.HasPrefix(id.Credential, signedCredential):
+		if !v.issuers.Load().Has(id.Credential) {
+			return fmt.Errorf("%w: the issuer or key that signed its token is no longer configured", ErrUnauthorized)
+		}
+	}
+	return nil
 }
 
 // NewVerifier combines a token store and a set of issuers (either may be
@@ -435,5 +504,11 @@ func Combine(ctx context.Context, a Authenticator, token, certSubject string) (I
 	if err != nil {
 		return Identity{}, err
 	}
-	return Merge(id, certSubject), nil
+	id = Merge(id, certSubject)
+	if r, ok := a.(interface{ Revoked(Identity) error }); ok {
+		if err := r.Revoked(id); err != nil {
+			return Identity{}, err
+		}
+	}
+	return id, nil
 }

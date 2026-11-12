@@ -240,11 +240,13 @@ from relayd.
 | Event | What `Register` does |
 |---|---|
 | relayd unreachable, or the connection lost | dials again after a backoff from 100 ms doubling to 10 s, jittered |
-| relayd sends GOAWAY (a restart, a drain, or `credential_expired`) | registers on a new connection at once; streams already open finish on the old one |
+| relayd sends GOAWAY (a restart, a drain, `credential_expired` or `credential_revoked`) | registers on a new connection at once; streams already open finish on the old one |
+| relayd refuses with `wrong_relay`, or sends GOAWAY `wrong_relay` | registers with the relay it names: the user's home ([User-owned services](#user-owned-services)) |
+| relayd refuses with `connection_limit` | retries with the backoff: a slot frees when a connection closes |
 | the token from `TokenSource` nears its expiry | registers on a new connection with a fresh token, then drains the old one ([Short-lived tokens](#short-lived-tokens)) |
 | a connection lost within a second of opening | backs off before the next dial, so a relayd that closes connections at once is not dialed in a loop |
 | `ctx` ends | sends GOAWAY (no new streams), gives open streams `ShutdownGrace`, resets the rest with `shutting_down`, returns nil |
-| relayd refuses the registration | returns the `*Error` at once: `unauthorized`, `forbidden` (no rule allows a name, a name is a configured target, or the registration was revoked on reload) or `protocol_error` (an invalid name) |
+| relayd refuses the registration | returns the `*Error` at once: `unauthorized` (also a revoked credential), `forbidden` (no rule allows a name, a name is a configured target, or the registration was revoked on reload) or `protocol_error` (an invalid name) |
 | relayd ignores the registration (it predates it) | returns `ErrNotRegistered` |
 
 A service process that also calls other targets uses a `Client` for
@@ -330,6 +332,16 @@ replies, err := c.Call(ctx, alice.Apply(sdk.Header{Target: "files", Method: "rea
 
 - `Route.Apply(h)` sets the fields on a header. The zero `Route`
   changes nothing.
+- **Several relays.** A user's services are served by the user's home
+  relay ([operations.md](operations.md#several-relays)). An `Open`,
+  `Call` or `Devices` that reaches another relay is refused with
+  `wrong_relay`, naming the home; the `Client` then opens the stream
+  there, on a connection of its own to that relay, and remembers the
+  home for the owner's next streams (at most 65,536 owners). It follows
+  at most two redirects in a row. `Register` follows the same refusal in
+  its handshake, and moves its registration when the home sends GOAWAY
+  `wrong_relay` after a membership change. Without `TLS.ServerName`
+  set, each relay is verified by its own host.
 - `Client.Devices(ctx, r)` lists the online devices of `r.Owner`, else
   of `r.ActAs`, else of the client's own identity; `r.Device` is
   ignored. Listing another user's devices takes the same share a call
@@ -391,7 +403,7 @@ Rules:
 
 | Error | Means | Retryable |
 |---|---|---|
-| `*sdk.Error` | a refusal or reset carrying a protocol code: `Code`, `Message`, `Retryable`, `Remote` (reported by the other side), and `TraceID` when relayd refused an open | per code |
+| `*sdk.Error` | a refusal or reset carrying a protocol code: `Code`, `Message`, `Retryable`, `Remote` (reported by the other side), `TraceID` when relayd refused an open, and `Relay` with `wrong_relay` | per code |
 | wraps `sdk.ErrUnavailable` | relayd could not be reached (dial, TLS, handshake) or the connection was lost; a certificate error is reported the same way, and its text says so | yes |
 | `sdk.ErrClientClosed` | the `Client` was closed | no |
 | `sdk.ErrSendClosed` | `Send` after `CloseSend` | no |
@@ -399,12 +411,14 @@ Rules:
 
 `sdk.Retryable(err)` reports whether trying again may succeed. The
 retryable codes are `rate_limited`, `target_unavailable`, `target_busy`,
-`stream_limit`, `resource_exhausted`, `shutting_down`, `idle_timeout` and
-`timeout`. Act on `Code`, never on `Message`. relayd does not send
+`stream_limit`, `resource_exhausted`, `shutting_down`, `idle_timeout`,
+`timeout`, `credential_expired`, `credential_revoked`, `connection_limit`
+and `wrong_relay`. Act on `Code`, never on `Message`. relayd does not send
 internal details: addresses and dial errors stay in its logs.
 
 Where the common codes come from:
-- **Dial:** `unauthorized`.
+- **Dial:** `unauthorized` (also a revoked credential); `connection_limit`
+  when the identity is at a quota.
 - **Open, refused by relayd:**
   - `forbidden`: the policy, which also covers unconfigured targets
     whenever `allow_targets` or `acl` is set;
@@ -561,6 +575,12 @@ can build its own instead, for example to reload certificates through
   revocation on reload, re-registration after a relayd restart and,
   behind a switchable TCP proxy, on the next relay as soon as the
   departing one sends GOAWAY.
+- `internal/app/cluster_test.go` runs four relays: devices and the
+  platform that know only one of them reach each user's home, the
+  `Client` remembers homes, and a member joining moves the users it
+  takes (`TestClusterSendsUsersHome`). `internal/app/quota_test.go` and
+  `revoke_test.go` cover the quotas and the revocations through
+  `Register` and `Dial`.
 - `internal/app/owned_test.go` runs users' devices with signed tokens
   and a delegating platform: listing, per-device routing, shares,
   refusals, rate limits per user, a session ending with its token, and
@@ -590,8 +610,10 @@ can build its own instead, for example to reload certificates through
 - **A `Client` does not refresh its token ahead of expiry.** It
   reconnects when relayd ends the session; only `Register` rotates
   early.
-- **`Devices` lists one relay.** With several replicas, each lists the
-  devices connected to it (D14 in [decisions.md](decisions.md)).
+- **Users' services follow their home relay.** With several relays,
+  `Register` and a `Client`'s streams to a user's services go to the
+  user's home relay, after a redirect the first time. Global
+  registrations are still per relay (D14 in [decisions.md](decisions.md)).
 - **No backoff, and no retry once a stream carries data.** Both are the
   application's decision for a `Client`. (`Register` does back off
   between its own dials.)

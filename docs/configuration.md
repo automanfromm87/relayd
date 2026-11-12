@@ -104,6 +104,8 @@ uses it with plaintext and the token `test-token`.
 | `auth.issuers[].keys_file` | required | a JWK Set of the issuer's public keys (Ed25519 or P-256, each with a `kid`); private keys are refused; re-read on reload |
 | `auth.issuers[].subject_prefix` | required | prepended to `sub` to form the subject, for example `user:`; letters, digits or `. _ - : / @` |
 | `auth.issuers[].max_lifetime_seconds` | 3600 | tokens that expire later than this after they are presented are refused |
+| `auth.revoked` | `[]` | revocations: `{subject}`, `{subject, device}` or `{subject, issued_before: <RFC 3339>}`; reloadable, and a reload ends the sessions they match ([ingress-and-auth.md](ingress-and-auth.md#revocation)) |
+| `auth.revoked_file` | — | more revocations, the same shape, YAML for `.yaml`/`.yml`, JSON otherwise; reloadable |
 
 ```yaml
 auth:
@@ -207,6 +209,27 @@ delegation:
 | `[].subjects` | required | subject patterns of the delegators; none may match a signed-token user |
 | `[].users` | required | patterns of the users they may act for |
 
+### Several relays: `cluster`
+
+Every relay, so that each user's devices register with one home relay
+and the others send clients there
+([operations.md](operations.md#several-relays)). Absent: a single relay.
+
+```yaml
+cluster:
+  self: relayd-7
+  members:
+  - {id: relayd-0, addr: relayd-0.relay.example.com:9000}
+  - {id: relayd-1, addr: relayd-1.relay.example.com:9000}
+```
+
+| Field | Default | Notes |
+|---|---|---|
+| `cluster.self` | the host name | this relay's member ID; in a StatefulSet the pod name, which is the host name |
+| `cluster.members` | required | every relay, this one included, the same list on every relay. Reloadable: a reload moves the users whose home changed |
+| `[].id` | required | stable name: hashing uses it, so renaming a member moves its users. Letters, digits or `. _ - : / @`; unique |
+| `[].addr` | required | `host:port` that devices and the platform dial; the relay's certificate must name the host |
+
 ### HTTP edge: `http`
 
 A listener for HTTP clients: its routes turn requests into streams
@@ -253,9 +276,13 @@ All three are reloadable, as are the registration rules. See
 | `max_payload_bytes` | 16 MiB | largest message relayd accepts (at most 1 GiB), announced in HELLO_ACK; also the largest HTTP request body, and the largest one-message answer, event or line from an HTTP target |
 | `stream_window_bytes` | 1 MiB | initial per-stream flow-control window (at least 16 KiB), announced in HELLO_ACK |
 | `max_buffered_bytes` | 1 GiB | process-wide budget for receive queues; a stream that does not fit is reset with `resource_exhausted` |
-| `stream_opens_per_second`, `stream_opens_burst` | 100, 200 | per (subject, target); excess opens are rejected with `rate_limited` |
-| `messages_per_second`, `messages_burst` | off | per subject; excess messages wait (shaping) |
-| `bytes_per_second`, `bytes_burst` | off | per subject; shaping |
+| `stream_opens_per_second`, `stream_opens_burst` | 100, 200 | per (principal, target); excess opens are rejected with `rate_limited` |
+| `messages_per_second`, `messages_burst` | off | per principal; excess messages wait (shaping) |
+| `bytes_per_second`, `bytes_burst` | off | per principal; shaping |
+| `max_connections_per_user` | 32 | connections of one signed-token user, all devices together; over it the handshake fails with `connection_limit` ([ingress-and-auth.md](ingress-and-auth.md#quotas)) |
+| `max_connections_per_device` | 4 | connections of one device of a user; at least 2, since a token rotation overlaps two |
+| `max_registrations_per_user` | 256 | names a user's connections register, summed |
+| `max_connections_per_subject` | off | connections of any other identity; a static token is often shared by many processes |
 
 ### Timeouts: `timeouts` (seconds)
 
@@ -344,6 +371,12 @@ Startup fails when:
 - a static token's subject is under an issuer's `subject_prefix`, or a
   delegation rule has no `subjects` or `users`, or subjects that could
   match an issuer's users;
+- a revocation has no `subject`, an invalid `device`, an `issued_before`
+  that is not RFC 3339, or `revoked_file` is unreadable or has unknown
+  fields;
+- `limits.max_connections_per_device` is 1;
+- `cluster` has no members, a member ID that is invalid or listed twice,
+  an `addr` that is not `host:port`, or a `self` that is not a member;
 - `allow_targets` or an ACL rule names, without a wildcard, a target
   that is neither configured nor allowed by a registration rule, or an
   ACL rule has no `subjects`;
@@ -368,7 +401,9 @@ Startup fails when:
 | Applied without restart | Needs a restart |
 |---|---|
 | client tokens (`auth.tokens`, `tokens_file`) | `listen_addr`, `admin.*` |
-| signed-token issuers (`auth.issuers`) and their key files, for new connections | |
+| signed-token issuers (`auth.issuers`) and their key files, for new connections; live sessions whose issuer or key is gone end | |
+| revocations (`auth.revoked`, `revoked_file`): new connections are refused, live sessions they match end | |
+| `cluster` members: new connections and streams use them; devices whose home moved are sent to it | |
 | `delegation` rules, for new streams | |
 | policy (`allow_targets`, `allow_methods`, `acl`) for new streams | `limits.*` |
 | `registration` rules, for new registrations; registrations they no longer allow are revoked | |
@@ -405,10 +440,14 @@ A reload re-reads and re-validates the whole file:
   `timeouts.shutdown_grace_seconds`. Registering again, it is refused
   with `forbidden`. Adding a service never needs a reload: once a rule
   covers it, it registers by connecting.
-- Issuers and their keys apply to the handshakes after the reload.
-  A session already authenticated with a signed token keeps running
-  until that token expires, at most `max_lifetime_seconds` later, even
-  when its key or issuer was removed.
+- Credentials apply to the handshakes after the reload, and every live
+  session is then checked again: one whose credential is revoked, or
+  whose static token, issuer or signing key is no longer configured,
+  ends at once with GOAWAY `credential_revoked`
+  ([ingress-and-auth.md](ingress-and-auth.md#revocation)).
+- A new `cluster` membership applies to new connections and streams;
+  each device whose user's home moved gets GOAWAY `wrong_relay` naming
+  the new home ([operations.md](operations.md#several-relays)).
 
 ## Examples
 

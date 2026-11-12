@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"relayd/internal/auth"
+	"relayd/internal/cluster"
 	"relayd/internal/httpmap"
 	"relayd/internal/protocol"
 	"relayd/internal/yaml"
@@ -58,9 +59,41 @@ type Config struct {
 	// into streams, for clients without the SDK (docs/edges.md). Nil
 	// disables it.
 	HTTP *HTTPConfig `json:"http,omitempty"`
+	// Cluster lists the relays that share users' services; nil is a
+	// single relay (docs/operations.md#several-relays).
+	Cluster *ClusterConfig `json:"cluster,omitempty"`
 
-	path       string
-	fileTokens []auth.TokenEntry
+	path        string
+	fileTokens  []auth.TokenEntry
+	fileRevoked []RevocationEntry
+}
+
+// ClusterConfig lists every relay. Each user's devices register with one
+// home relay, chosen by hashing the user over the members; the others
+// send clients there. Reloadable.
+type ClusterConfig struct {
+	// Self is this relay's member ID. Default: the host name, which is
+	// the pod name in a Kubernetes StatefulSet.
+	Self string `json:"self"`
+	// Members are all the relays, this one included.
+	Members []ClusterMember `json:"members"`
+}
+
+// ClusterMember is one relay: a stable ID and the address clients dial.
+type ClusterMember struct {
+	ID   string `json:"id"`
+	Addr string `json:"addr"`
+}
+
+// RevocationEntry refuses credentials before they expire: every
+// credential of a subject, those of one device, or those issued before a
+// time (docs/ingress-and-auth.md#revocation).
+type RevocationEntry struct {
+	Subject string `json:"subject"`
+	Device  string `json:"device"`
+	// IssuedBefore is an RFC 3339 time: only signed tokens issued earlier
+	// are refused, so the user can sign in again.
+	IssuedBefore string `json:"issued_before"`
 }
 
 // AdminConfig configures the admin HTTP listener (metrics, health).
@@ -81,6 +114,11 @@ type AuthConfig struct {
 	// Issuers are platforms whose signed short-lived tokens are accepted
 	// (docs/ingress-and-auth.md#signed-tokens). Reloadable.
 	Issuers []IssuerConfig `json:"issuers"`
+	// Revoked refuses credentials before they expire, and a reload ends
+	// the sessions they authenticated. RevokedFile holds more entries, as
+	// a YAML or JSON array. Both reloadable.
+	Revoked     []RevocationEntry `json:"revoked"`
+	RevokedFile string            `json:"revoked_file"`
 }
 
 // IssuerConfig is a platform that signs tokens for its users' devices.
@@ -310,6 +348,12 @@ type Limits struct {
 	MessagesBurst        int     `json:"messages_burst"`
 	BytesPerSecond       float64 `json:"bytes_per_second"`
 	BytesBurst           int     `json:"bytes_burst"`
+	// Quotas per identity (docs/ingress-and-auth.md#quotas). A user is a
+	// signed-token identity; any other identity is a subject.
+	MaxConnectionsPerUser    int `json:"max_connections_per_user"`
+	MaxConnectionsPerDevice  int `json:"max_connections_per_device"`
+	MaxRegistrationsPerUser  int `json:"max_registrations_per_user"`
+	MaxConnectionsPerSubject int `json:"max_connections_per_subject"`
 }
 
 // Timeouts in seconds. See the package doc for 0 and negatives.
@@ -446,6 +490,22 @@ func (t Timeouts) CertReload() time.Duration    { return seconds(t.CertReloadSec
 // Effective limits. Zero means unlimited/disabled.
 func (l Limits) Connections() int      { return count(l.MaxConnections, 10000) }
 func (l Limits) ConnectionsPerIP() int { return count(l.MaxConnectionsPerIP, 0) }
+
+// ConnectionsPerUser bounds one signed-token user's connections, across
+// its devices. Default 32.
+func (l Limits) ConnectionsPerUser() int { return count(l.MaxConnectionsPerUser, 32) }
+
+// ConnectionsPerDevice bounds one device's connections. Default 4: a
+// token rotation or a GOAWAY briefly overlaps two.
+func (l Limits) ConnectionsPerDevice() int { return count(l.MaxConnectionsPerDevice, 4) }
+
+// RegistrationsPerUser bounds the names one user's connections register,
+// counted per connection. Default 256.
+func (l Limits) RegistrationsPerUser() int { return count(l.MaxRegistrationsPerUser, 256) }
+
+// ConnectionsPerSubject bounds the connections of any other identity.
+// Off by default: a static token is often shared by many processes.
+func (l Limits) ConnectionsPerSubject() int { return count(l.MaxConnectionsPerSubject, 0) }
 func (l Limits) StreamsPerSession() int {
 	return count(l.MaxStreamsPerSession, protocol.DefaultMaxStreams)
 }
@@ -581,6 +641,12 @@ func (c *Config) Resolve() error {
 		}
 		c.fileTokens = entries
 	}
+	c.fileRevoked = nil
+	if c.Auth.RevokedFile != "" {
+		if err := readList(c.Auth.RevokedFile, &c.fileRevoked); err != nil {
+			return fmt.Errorf("config: auth.revoked_file: %w", err)
+		}
+	}
 	for i := range c.Auth.Issuers {
 		is := &c.Auth.Issuers[i]
 		if strings.TrimSpace(is.KeysFile) == "" {
@@ -604,6 +670,63 @@ func (c *Config) Issuers() (*auth.Issuers, error) {
 			MaxLifetime: is.MaxLifetime(), Keys: is.keys})
 	}
 	return auth.NewIssuers(list)
+}
+
+// Revocations builds the revocations from auth.revoked and the entries
+// Resolve read from auth.revoked_file.
+func (c *Config) Revocations() (*auth.Revocations, error) {
+	entries := append(append([]RevocationEntry(nil), c.Auth.Revoked...), c.fileRevoked...)
+	list := make([]auth.Revocation, 0, len(entries))
+	for i, e := range entries {
+		r := auth.Revocation{Subject: e.Subject, Device: e.Device}
+		if e.IssuedBefore != "" {
+			t, err := time.Parse(time.RFC3339, e.IssuedBefore)
+			if err != nil {
+				return nil, fmt.Errorf("auth: revocation %d (%s): issued_before must be an RFC 3339 time", i, e.Subject)
+			}
+			r.IssuedBefore = t
+		}
+		list = append(list, r)
+	}
+	return auth.NewRevocations(list)
+}
+
+// ClusterMembership builds the membership from the cluster section; nil
+// without one. Self defaults to the host name.
+func (c *Config) ClusterMembership() (*cluster.Membership, error) {
+	if c.Cluster == nil {
+		return nil, nil
+	}
+	self := c.Cluster.Self
+	if self == "" {
+		h, err := os.Hostname()
+		if err != nil {
+			return nil, fmt.Errorf("cluster: self is not set, and the host name is unknown: %v", err)
+		}
+		self = h
+	}
+	members := make([]cluster.Member, 0, len(c.Cluster.Members))
+	for _, m := range c.Cluster.Members {
+		members = append(members, cluster.Member{ID: m.ID, Addr: m.Addr})
+	}
+	return cluster.New(self, members)
+}
+
+// readList decodes a YAML (.yaml, .yml) or JSON file holding an array
+// into v, refusing unknown fields.
+func readList(path string, v any) error {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	if IsYAML(path) {
+		if data, err = yaml.ToJSON(data); err != nil {
+			return err
+		}
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	return dec.Decode(v)
 }
 
 // clientAuth reports whether native clients must present a credential:
@@ -662,6 +785,15 @@ func (c *Config) Validate() error {
 		if len(r.Users) == 0 {
 			add("delegation[%d]: users is required", i)
 		}
+	}
+	if _, err := c.Revocations(); err != nil {
+		add("auth.revoked: %v", strings.TrimPrefix(err.Error(), "auth: "))
+	}
+	if _, err := c.ClusterMembership(); err != nil {
+		add("%v", err)
+	}
+	if n := c.Limits.MaxConnectionsPerDevice; n == 1 {
+		add("limits.max_connections_per_device must be at least 2: a token rotation overlaps two connections")
 	}
 	// A signed token names a user under its issuer's prefix: no other
 	// identity may live there, and no user may become a delegator.
