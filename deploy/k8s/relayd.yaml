@@ -69,6 +69,10 @@ data:
       stream_opens_burst: 400
       messages_per_second: 20000
       messages_burst: 40000
+      # New connections per second, before TLS. The default, 500 per CPU,
+      # counts GOMAXPROCS, which is the node's CPUs when the pod has no
+      # CPU limit, as here: set it for the CPU the pod is sure to get.
+      handshakes_per_second: 500
 
     timeouts:
       keepalive_interval_seconds: 30
@@ -140,8 +144,8 @@ spec:
             # Soft limit for the Go GC, ~80% of limits.memory: the cgroup
             # also charges kernel socket buffers (thousands of TCP
             # connections), so the GC must react before the OOM line, not
-            # at it. Budget (docs/operations.md, Capacity): ~75 KiB per
-            # connection x max_connections (5000: ~370 MiB) +
+            # at it. Budget (docs/operations.md, Capacity): ~60 KiB per
+            # connection x max_connections (5000: ~300 MiB) +
             # max_buffered_bytes (256 MiB) + forwarded streams must stay
             # well below it. Change all of them together with
             # limits.memory; for more connections, add replicas.

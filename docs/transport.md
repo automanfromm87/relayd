@@ -97,20 +97,23 @@ would corrupt the connection for every stream sharing it.
 ## Read path
 
 ```text
-raw net.Conn ──▶ deadlineReader ──▶ bufio.Reader (16 KiB) ──▶ Codec.Decode
+raw net.Conn ──▶ deadlineReader ──▶ bufio.Reader (4 KiB) ──▶ Codec.Decode
                  (refresh idle deadline,
                   record LastRead)
 ```
 
 - `ReadEnvelope` must be called from a single goroutine (the session's
   read loop).
-- The 16 KiB read buffer is allocated by the first `ReadEnvelope`, not at
+- The 4 KiB read buffer is allocated by the first `ReadEnvelope`, not at
   accept, so a peer that connects and never completes TLS costs no
-  buffer. 16 KiB matches the largest TLS record: a TLS connection returns
-  at most one record per read, so a larger buffer saves no reads, and
-  large payloads bypass the buffer anyway. An A/B benchmark against the
-  earlier eagerly allocated 32 KiB buffer showed no throughput
-  difference, for 512 B or 64 KiB messages.
+  buffer. It is held for the life of the connection, and most
+  connections are idle devices: at 16 KiB it was half of a relay's live
+  heap ([load-tests.md](load-tests.md#what-the-tests-changed)). 4 KiB
+  still batches many small frames per read; TLS keeps the rest of a
+  record in its own buffer, and a payload larger than the buffer
+  bypasses it. A/B benchmarks showed no throughput difference, for
+  512 B or 64 KiB messages, between 4 and 16 KiB, nor earlier between
+  16 KiB and an eagerly allocated 32 KiB buffer.
 - Before every raw read, `deadlineReader` refreshes the read deadline when
   an idle timeout is set. That turns the deadline into a "no bytes for d"
   timeout.

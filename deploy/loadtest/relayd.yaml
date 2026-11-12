@@ -1,0 +1,63 @@
+# relayd in the load test cluster (compose.yml, docs/load-tests.md).
+# Every relay reads this file; cluster.self is the container's hostname.
+# Devices sign in with tokens the loadgen signs; the platform (token
+# test-token) acts for their users.
+listen_addr: ":9000"
+admin:
+  addr: ":9090"
+  pprof: true # published on 127.0.0.1 only
+
+auth:
+  tokens:
+  - subject: platform
+    sha256: "4c5dc9b7708905f77f5e5d16316b5dfb425e68cb326dcd55a860e90a7707031e" # test-token
+  issuers:
+  - issuer: https://platform.local
+    audience: relayd
+    keys_file: /etc/relayd/certs/loadtest.jwks.json # public keys only
+    subject_prefix: "user:"
+    max_lifetime_seconds: 3600
+
+registration:
+- {subjects: ["user:*"], targets: ["local-*"]}
+delegation:
+- {subjects: [platform], users: ["user:*"]}
+allow_targets: ["local-*"]
+acl:
+- {subjects: [platform], targets: ["local-*"], methods: [echo]}
+
+cluster:
+  members:
+  - {id: relay1, addr: "relay1:9000"}
+  - {id: relay2, addr: "relay2:9000"}
+  - {id: relay3, addr: "relay3:9000"}
+
+limits:
+  max_connections: 100000
+  # The platform opens every call on a few connections.
+  stream_opens_per_second: 20000
+  stream_opens_burst: 40000
+
+timeouts:
+  shutdown_grace_seconds: 10
+
+tls:
+  enabled: true
+  cert_file: /etc/relayd/certs/relayd.crt
+  key_file: /etc/relayd/certs/relayd.key
+  client_ca_file: /etc/relayd/certs/ca.crt
+  require_client_cert: false # devices sign in with a token alone
+  min_version: "1.2"
+
+# No configured targets: the devices are reached on their own connections.
+# Validation still wants egress TLS outside dev_mode.
+egress_tls:
+  enabled: true
+  cert_file: /etc/relayd/certs/relayd-client.crt
+  key_file: /etc/relayd/certs/relayd-client.key
+  ca_file: /etc/relayd/certs/ca.crt
+  min_version: "1.2"
+
+log:
+  level: info
+  format: json

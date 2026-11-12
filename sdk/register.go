@@ -53,22 +53,30 @@ var ErrNotRegistered = errors.New("relayd: the targets were not registered (rela
 // target; Stream.Caller is the client's identity.
 //
 // Register keeps the registration up:
-//   - a lost connection is dialed again, after a backoff that starts at
-//     100 ms and doubles up to 10 s;
+//   - a failed dial is tried again after a backoff that starts at 100 ms
+//     and doubles up to 10 s; relayd over its handshake rate closes the
+//     connection before TLS, which counts as such a failure;
+//   - a lost connection that had lasted is dialed again after a random
+//     moment of up to a second, so that the devices of a relay that went
+//     away do not all come back in the same instant;
 //   - when relayd announces that it is going away (GOAWAY, for example
-//     during a restart), a new connection registers at once and the
-//     streams already open finish on the old one;
+//     during a restart), a new connection registers after such a moment
+//     and the streams already open finish on the old one;
 //   - with ClientConfig.TokenSource and short-lived signed tokens, each
 //     registration is replaced a little before its token expires (a tenth
-//     of its lifetime, at least 10 s): the new connection, with a fresh
-//     token, registers first, then the old one drains. relayd would
-//     otherwise end the session when the token expires;
+//     of its lifetime, at least 10 s, plus up to another tenth at random,
+//     so that devices that connected together do not stay in step): the
+//     new connection, with a fresh token, registers first, then the old
+//     one drains. relayd would otherwise end the session when the token
+//     expires;
 //   - with several relays, a user's device registers with the user's home
 //     relay: any other relay refuses it with wrong_relay, naming the home,
 //     and Register connects there instead. When the membership changes,
 //     the old home sends GOAWAY naming the new one, and Register moves
 //     its registration there, new connection first. If the home cannot be
-//     reached, Register asks Addr again;
+//     reached for 15 s, Register asks Addr again (the membership may have
+//     changed); until then it dials the home, which is most likely
+//     restarting;
 //   - when ctx ends, Register asks relayd for no new streams (GOAWAY),
 //     gives open streams ShutdownGrace to finish, and returns nil.
 //
@@ -120,6 +128,9 @@ type registrar struct {
 	// addr is the relay to register with: Addr, or the home relay another
 	// relay named. Only the run loop uses it.
 	addr string
+	// homeDown is when the home relay started failing; zero while it
+	// answers.
+	homeDown time.Time
 }
 
 // follow points the registration at the relay err names (wrong_relay),
@@ -131,17 +142,42 @@ func (r *registrar) follow(err error, redirects *int) bool {
 	}
 	*redirects++
 	r.log.Info("relayd sent the registration to the home relay", "from", r.addr, "to", relay)
-	r.addr = relay
+	r.setAddr(relay)
 	return true
 }
 
-// fallBack points the registration at Addr again after the home relay
-// could not be reached: Addr names the home anew, or serves the
-// registration if the membership changed.
+// setAddr points the registration at relay.
+func (r *registrar) setAddr(relay string) {
+	r.addr = relay
+	r.homeDown = time.Time{}
+}
+
+// homeGrace is how long the home relay may be unreachable before Register
+// asks Addr again.
+const homeGrace = 15 * time.Second
+
+// fallBack points the registration at Addr again once the home relay has
+// been unreachable for homeGrace: Addr names the home anew, or serves the
+// registration if the membership changed. Until then the home is dialed
+// again, with backoff: it is most likely restarting, and asking Addr
+// would cost another relay a handshake only to name the same home, for
+// every device of the home at once.
 func (r *registrar) fallBack(err error) {
-	if r.addr != r.cc.Addr && errors.Is(err, ErrUnavailable) {
-		r.log.Warn("the home relay is unreachable; asking Addr again", "home", r.addr, "err", err)
-		r.addr = r.cc.Addr
+	if r.addr == r.cc.Addr {
+		return
+	}
+	if !errors.Is(err, ErrUnavailable) {
+		r.homeDown = time.Time{} // a refusal: the home is up
+		return
+	}
+	now := time.Now()
+	if r.homeDown.IsZero() {
+		r.homeDown = now
+	}
+	if down := now.Sub(r.homeDown); down >= homeGrace {
+		r.log.Warn("the home relay is unreachable; asking Addr again", "home", r.addr,
+			"down_ms", down.Milliseconds(), "err", err)
+		r.setAddr(r.cc.Addr)
 	}
 }
 
@@ -180,8 +216,18 @@ const quickLoss = time.Second
 
 // rotationLead is how long before its token expires a registration is
 // replaced: a tenth of the token's remaining lifetime, at least
-// minRotationLead. relayd ends the session when the token expires.
-func rotationLead(left time.Duration) time.Duration { return max(minRotationLead, left/10) }
+// minRotationLead, plus up to another tenth at random (up to half the
+// time left beyond the lead, for a token barely longer than it). relayd
+// ends the session when the token expires. Without the random part,
+// devices that connected together (after their relay restarted, say)
+// would replace their registrations together at every lifetime.
+func rotationLead(left time.Duration) time.Duration {
+	lead := max(minRotationLead, left/10)
+	if room := left - lead; room > 0 {
+		lead += rand.N(min(left/10, room/2) + 1)
+	}
+	return lead
+}
 
 const minRotationLead = 10 * time.Second
 
@@ -262,7 +308,7 @@ func (r *registrar) run(ctx context.Context) error {
 		case <-cur.sess.PeerGoingAway():
 			if info := cur.sess.PeerGoAwayInfo(); info.Code == protocol.CodeWrongRelay && info.Relay != "" {
 				log.Info("relayd moved the registration to another relay", "to", info.Relay, "streams", cur.sess.NumStreams())
-				r.addr = info.Relay
+				r.setAddr(info.Relay)
 			} else {
 				log.Info("relayd is going away; registering on a new connection", "streams", cur.sess.NumStreams())
 			}
@@ -286,7 +332,12 @@ func (r *registrar) run(ctx context.Context) error {
 		lived := time.Since(cur.start)
 		cur = nil
 		if lived >= quickLoss {
+			// Soon, not at once: every device of a relay that went away
+			// would dial at the same moment.
 			backoff = 0
+			if !wait(ctx, rand.N(reconnectSpread)) {
+				return nil
+			}
 			continue
 		}
 		backoff = nextBackoff(backoff)
@@ -324,10 +375,13 @@ func (r *registrar) connect(ctx context.Context) (*registration, error) {
 		_ = tc.Close()
 		return nil, ErrNotRegistered
 	}
+	r.homeDown = time.Time{} // the home answered: its next failure starts a new grace
 	reg := &registration{ack: ack, done: make(chan struct{}), start: time.Now()}
 	if exp, ok := tokenExpiry(token); ok && cc.TokenSource != nil {
-		if left := time.Until(exp); left > rotationLead(left) {
-			reg.rotateAt(left - rotationLead(left))
+		if left := time.Until(exp); left > 0 {
+			if lead := rotationLead(left); left > lead {
+				reg.rotateAt(left - lead)
+			}
 		}
 	}
 	reg.sess = session.New(tc, session.HandlerFunc(func(sctx context.Context, _ *session.Session, st *session.Stream) {
@@ -369,11 +423,21 @@ func nextBackoff(d time.Duration) time.Duration {
 	return min(2*d, 10*time.Second)
 }
 
+// reconnectSpread is how long, at most, Register waits at random before
+// it replaces a connection that was lost, or that relayd is closing
+// (GOAWAY), when that connection had lasted: the devices of a relay that
+// went away then come back spread out, not all in the same instant.
+const reconnectSpread = time.Second
+
 // sleep waits for about d, jittered down by up to half, so that services
 // that lost relayd together do not all dial it again at the same moment.
 // It reports false when ctx ended first.
 func sleep(ctx context.Context, d time.Duration) bool {
-	d -= rand.N(d/2 + 1)
+	return wait(ctx, d-rand.N(d/2+1))
+}
+
+// wait waits for d; it reports false when ctx ended first.
+func wait(ctx context.Context, d time.Duration) bool {
 	t := time.NewTimer(d)
 	defer t.Stop()
 	select {

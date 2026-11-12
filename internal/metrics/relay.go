@@ -1,6 +1,9 @@
 package metrics
 
-import "runtime"
+import (
+	"runtime"
+	rtmetrics "runtime/metrics"
+)
 
 // Relay is every metric relayd exports. Labels are bounded: target is a
 // configured target name, method goes through Policy.MethodLabel,
@@ -77,5 +80,30 @@ func NewRelay(version string, buffered func() int64) *Relay {
 		r.GaugeFunc("relayd_buffered_bytes", "Bytes buffered in stream receive queues.", func() float64 { return float64(buffered()) })
 	}
 	r.GaugeFunc("relayd_goroutines", "Number of goroutines.", func() float64 { return float64(runtime.NumGoroutine()) })
+	if _, ok := cpuSeconds(); ok {
+		r.CounterFunc("relayd_cpu_seconds_total", "CPU time the process used, user and system.", func() float64 {
+			s, _ := cpuSeconds()
+			return s
+		})
+	}
+	r.GaugeFunc("relayd_heap_live_bytes", "Heap bytes still in use after the last garbage collection: what keeps growing on a leak.",
+		func() float64 { return runtimeValue("/gc/heap/live:bytes") })
+	r.GaugeFunc("relayd_memory_bytes", "Memory the Go runtime holds from the operating system (about the resident set).",
+		func() float64 {
+			return runtimeValue("/memory/classes/total:bytes") - runtimeValue("/memory/classes/heap/released:bytes")
+		})
 	return m
+}
+
+// runtimeValue reads one runtime metric; 0 if this Go has no such metric.
+func runtimeValue(name string) float64 {
+	s := []rtmetrics.Sample{{Name: name}}
+	rtmetrics.Read(s)
+	switch s[0].Value.Kind() {
+	case rtmetrics.KindUint64:
+		return float64(s[0].Value.Uint64())
+	case rtmetrics.KindFloat64:
+		return s[0].Value.Float64()
+	}
+	return 0
 }

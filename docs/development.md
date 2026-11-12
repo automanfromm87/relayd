@@ -5,6 +5,7 @@
 ```text
 cmd/apps/relayd      main: flags, signals, logging; everything else is internal/app
 cmd/apps/echo        test peer on the public SDK: server | http-server | register | client | ping | bench | devices | token
+cmd/apps/loadgen     load generator on the public SDK: users' devices and the platform  docs/load-tests.md
 sdk                      public Go SDK for clients and targets       docs/sdk.md
 internal/protocol    L4  wire format, envelope, error model          docs/protocol.md
 internal/transport       framed connections                          docs/transport.md
@@ -27,7 +28,8 @@ internal/admin           /healthz, /readyz, /metrics, pprof
 internal/app             assembly, lifecycle, reload; end-to-end tests
 configs/                 sample configurations (YAML)
 deploy/k8s/              Kubernetes example
-scripts/                 gen-certs.sh, smoke.sh
+deploy/loadtest/         a cluster of three relays and the load generator, in containers
+scripts/                 gen-certs.sh, smoke.sh, loadtest.sh
 docs/                    design documents
 ```
 
@@ -71,6 +73,7 @@ docs/                    design documents
 | users' devices | `internal/app/owned_test.go`, `auth.TestSignedTokens`, `auth.TestParseJWKS`, `auth.TestVerifier`, `routing.TestPolicyDelegation`, `routing.TestPolicyServeNeedsADeviceForUsers`, `config.TestIssuerAndDelegationValidation`, `config.TestMayMatchUnder` | signed tokens (algorithms, claims, keys, refusals), devices registering per owner, listing, delegation, shares, isolation of users with the same device ID, rate limits per user, a session ending with its token, `Register` refreshing its token early (see [routing.md](routing.md#user-owned-services)) |
 | quotas, revocation, several relays | `internal/app/quota_test.go`, `revoke_test.go`, `cluster_test.go`, `auth.TestRevocations`, `auth.TestVerifierRecheck`, `ingress.TestNewSessionsAreRechecked`, `handshake.TestHandshakeAdmit`, `cluster.TestHomes` | connection and registration quotas; a reload ending revoked sessions, by device, `issued_before`, a removed key or a removed static token; four relays where devices and the platform reach each user's home, and a joining member takes its users |
 | smoke | `scripts/smoke.sh` | real binaries, mTLS on both legs |
+| load | `scripts/loadtest.sh`, `cmd/apps/loadgen`; `ingress.TestHandshakeRate`, `ingress.TestHandshakeBurstDefault`, `app.TestHandshakeRateFromConfig`, `app.TestReconnectsAreSpread`, `app.TestDevicesWaitForTheirHome` | tens of thousands of devices on three relays in containers, soak, restarts, crashes, a frozen relay and reconnect storms ([load-tests.md](load-tests.md)); the handshake rate and its burst, reconnects spread out, devices waiting for their home |
 
 ### Regression tests
 
@@ -127,6 +130,16 @@ Found while building the SDK:
 |---|---|
 | `app.TestRegressionTargetExitAfterAnswerIsOK` | a target that drained and exited right after its last answer had that stream counted as `target_gone` |
 | `sdk.TestClientReconnectsOnGoAway` | covers the SDK side of the same race: a complete answer reported as a lost connection |
+
+Found by the load tests ([load-tests.md](load-tests.md#what-the-tests-changed)):
+
+| Test | Defect |
+|---|---|
+| `session.TestKeepaliveFastPong` | a PING was timed from the end of its write, so a PONG read before the write returned looked older than the PING: keepalive closed about 0.2% of healthy connections, 25 s after they opened |
+| `sdk.TestFallBackWaitsForTheHome` | `Register` asked `Addr` again after every failure to reach the home relay, so each retry of each device of a restarting relay cost another relay a handshake to name the same home |
+| `app.TestReconnectsAreSpread` | after a lost connection or a GOAWAY, every device of a relay dialed again in the same instant |
+| `sdk.TestRotationLeadIsSpread` | devices that connected together replaced their registrations together at every token lifetime |
+| `ingress.TestHandshakeBurstDefault` | the default handshake burst was a second's worth, admitted at once: in a reconnect storm it held a relay's CPUs long enough to delay the open sessions' calls by 123 ms |
 
 ### Writing tests
 
@@ -218,6 +231,21 @@ go test -run '^$' -bench BenchmarkStreamOpen -benchmem ./internal/app/
 
 Each iteration is one short stream: OPEN, one echoed message, CLOSE both
 ways. The baseline is in [observability.md](observability.md#cost).
+
+## Load tests
+
+A cluster of three relays and the load generator, in containers
+(Docker Compose or podman-compose):
+
+```sh
+./scripts/gen-certs.sh 7                     # once
+./scripts/loadtest.sh up
+./scripts/loadtest.sh run -users 15000 -devices 2 -qps 300 -duration 5m > run.jsonl
+./scripts/loadtest.sh down
+```
+
+What it runs, what a report line holds, the experiments and their
+results are in [load-tests.md](load-tests.md).
 
 ## Local certificates
 

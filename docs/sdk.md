@@ -239,9 +239,11 @@ from relayd.
 
 | Event | What `Register` does |
 |---|---|
-| relayd unreachable, or the connection lost | dials again after a backoff from 100 ms doubling to 10 s, jittered |
-| relayd sends GOAWAY (a restart, a drain, `credential_expired` or `credential_revoked`) | registers on a new connection at once; streams already open finish on the old one |
+| relayd unreachable, or over its handshake rate (it closes the connection before TLS) | dials again after a backoff from 100 ms doubling to 10 s, jittered down by up to half |
+| the connection lost, after it lasted a second | dials again after a random moment of up to 1 s: the devices of a relay that went away come back spread out, not in one instant |
+| relayd sends GOAWAY (a restart, a drain, `credential_expired` or `credential_revoked`) | registers on a new connection after a random moment of up to 1 s; streams already open finish on the old one |
 | relayd refuses with `wrong_relay`, or sends GOAWAY `wrong_relay` | registers with the relay it names: the user's home ([User-owned services](#user-owned-services)) |
+| the home relay unreachable | dials the home again, with the backoff, for 15 s: it is most likely restarting, and asking `Addr` would cost another relay a handshake only to name the same home. Then asks `Addr` again, in case the membership changed |
 | relayd refuses with `connection_limit` | retries with the backoff: a slot frees when a connection closes |
 | the token from `TokenSource` nears its expiry | registers on a new connection with a fresh token, then drains the old one ([Short-lived tokens](#short-lived-tokens)) |
 | a connection lost within a second of opening | backs off before the next dial, so a relayd that closes connections at once is not dialed in a loop |
@@ -292,10 +294,13 @@ err = sdk.Register(ctx, sdk.RegisterConfig{
 - **Refresh before expiry.** relayd ends a session when its token
   expires (GOAWAY `credential_expired`). `Register` does not wait for
   that. When the token is a JWT with `exp`, it registers again ahead of
-  expiry, by a tenth of the remaining lifetime and at least 10 s: first
-  on a new connection with a fresh token, and only then does it drain
-  the old connection. Callers see no gap
-  (`TestRegisterRotatesBeforeTokenExpiry`).
+  expiry, by a tenth of the remaining lifetime and at least 10 s, plus
+  up to another tenth at random: first on a new connection with a fresh
+  token, and only then does it drain the old connection. Callers see no
+  gap (`TestRegisterRotatesBeforeTokenExpiry`). The random part keeps
+  devices that connected together, after their relay restarted for
+  example, from replacing their registrations together at every
+  lifetime ([load-tests.md](load-tests.md#soak)).
 - **A `Client`** reconnects on that GOAWAY as on any other: its next
   `Open` dials with a fresh token, and streams in flight finish on the
   old connection within relayd's shutdown grace.
@@ -573,19 +578,29 @@ can build its own instead, for example to reload certificates through
 - `internal/app/registration_test.go` drives `Register` against a full
   relayd: refusals, load sharing between instances, a graceful stop,
   revocation on reload, re-registration after a relayd restart and,
-  behind a switchable TCP proxy, on the next relay as soon as the
-  departing one sends GOAWAY.
+  behind a switchable TCP proxy, on the next relay within a second of
+  the departing one's GOAWAY.
 - `internal/app/cluster_test.go` runs four relays: devices and the
   platform that know only one of them reach each user's home, the
   `Client` remembers homes, and a member joining moves the users it
-  takes (`TestClusterSendsUsersHome`). `internal/app/quota_test.go` and
-  `revoke_test.go` cover the quotas and the revocations through
-  `Register` and `Dial`.
+  takes (`TestClusterSendsUsersHome`); devices moved together reconnect
+  spread over a second (`TestReconnectsAreSpread`); a device whose home
+  is down dials the home again instead of costing another relay a
+  handshake per retry (`TestDevicesWaitForTheirHome`).
+  `internal/app/quota_test.go` and `revoke_test.go` cover the quotas,
+  the handshake rate and the revocations through `Register` and `Dial`.
 - `internal/app/owned_test.go` runs users' devices with signed tokens
   and a delegating platform: listing, per-device routing, shares,
   refusals, rate limits per user, a session ending with its token, and
   `Register` replacing its registration before the token expires.
-- `sdk/sdk_internal_test.go` covers the defaults and the error mapping.
+- `sdk/sdk_internal_test.go` covers the defaults, the error mapping, how
+  long `Register` waits for an unreachable home
+  (`TestFallBackWaitsForTheHome`), and the spread of its token rotations
+  (`TestRotationLeadIsSpread`).
+- `cmd/apps/loadgen` drives tens of thousands of `Register` devices and
+  a platform `Client` against a cluster of relays
+  ([load-tests.md](load-tests.md)); like echo, it uses the public SDK
+  only.
 - `cmd/apps/echo` `TestUsesOnlyThePublicSDK` fails if the reference
   integration imports anything from `relayd/` other than `relayd/sdk`.
 - `scripts/smoke.sh` runs the SDK-based echo client, target and bench

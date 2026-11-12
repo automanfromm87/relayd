@@ -517,6 +517,10 @@ func (s *Session) flushLocked() error {
 }
 
 func (s *Session) writeControl(env *protocol.Envelope) error {
+	var pingStart time.Time
+	if env.Kind == protocol.KindPing {
+		pingStart = time.Now()
+	}
 	err := s.conn.WriteEnvelope(s.ctx, env)
 	if errors.Is(err, protocol.ErrFrameTooLarge) && env.Kind.IsReset() {
 		// The peer announced a smaller limit than the reset needs; it
@@ -530,9 +534,12 @@ func (s *Session) writeControl(env *protocol.Envelope) error {
 	case err == nil:
 		if env.Kind == protocol.KindPing {
 			// pingSent tracks the oldest PING not yet answered by any
-			// incoming byte, so later PINGs cannot restart the clock.
+			// incoming byte, so later PINGs cannot restart the clock. It is
+			// when the PING's write began, not when it returned: a fast
+			// peer's answer can be read before the write returns, and would
+			// then look older than the PING.
 			if prev := s.pingSent.Load(); prev == 0 || !time.Unix(0, prev).After(s.conn.LastRead()) {
-				s.pingSent.Store(time.Now().UnixNano())
+				s.pingSent.Store(pingStart.UnixNano())
 			}
 			if env.Header.Seq == 0 {
 				s.kaQueued.Store(false)
@@ -928,9 +935,10 @@ func (s *Session) keepalive() {
 }
 
 // checkLiveness sends keepalive PINGs and reports a dead peer. Incoming
-// bytes of any kind prove liveness. A PING counts from the moment it is
-// written, not queued: behind a large outgoing frame it may wait, and
-// meanwhile the write timeout guards the connection, not the PING.
+// bytes of any kind prove liveness. A PING counts from the moment its
+// write begins, not when it was queued: behind a large outgoing frame it
+// may wait, and meanwhile the write timeout guards the connection, not
+// the PING.
 func (s *Session) checkLiveness(now time.Time) error {
 	iv, kt := s.cfg.KeepaliveInterval, s.cfg.KeepaliveTimeout
 	in := s.conn.LastRead()

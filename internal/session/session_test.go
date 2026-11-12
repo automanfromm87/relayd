@@ -421,6 +421,36 @@ func TestKeepalive(t *testing.T) {
 	}
 }
 
+// pongFirst delivers the answer to every PING before WriteEnvelope
+// returns, as a fast peer can on a busy machine: the reader takes the
+// PONG while the writer has not resumed yet.
+type pongFirst struct{ transport.Conn }
+
+func (c pongFirst) WriteEnvelope(ctx context.Context, env *protocol.Envelope) error {
+	before := c.LastRead()
+	if err := c.Conn.WriteEnvelope(ctx, env); err != nil || env.Kind != protocol.KindPing {
+		return err
+	}
+	for deadline := time.Now().Add(time.Second); !c.LastRead().After(before) && time.Now().Before(deadline); {
+		time.Sleep(time.Millisecond)
+	}
+	return nil
+}
+
+// A PONG read before the write of its PING returned still answers it.
+func TestKeepaliveFastPong(t *testing.T) {
+	cc, sc := tcpPair(t)
+	server := New(transport.Wrap(sc), echoHandler(), Config{}) // quiet: only PONGs
+	client := New(pongFirst{transport.Wrap(cc)}, nil, Config{KeepaliveInterval: 50 * time.Millisecond, KeepaliveTimeout: 100 * time.Millisecond})
+	go func() { _ = server.Run(context.Background()) }()
+	go func() { _ = client.Run(context.Background()) }()
+	t.Cleanup(func() { _ = client.Close(); _ = server.Close() })
+	time.Sleep(time.Second)
+	if client.Closed() {
+		t.Fatalf("keepalive closed a session whose every PING was answered: %v", client.Err())
+	}
+}
+
 func TestIdleTimeoutOnlyWithoutStreams(t *testing.T) {
 	cfg := Config{IdleTimeout: 200 * time.Millisecond, KeepaliveInterval: 50 * time.Millisecond}
 	client, server := pair(t, echoHandler(), cfg, Config{KeepaliveInterval: 50 * time.Millisecond})

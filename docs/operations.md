@@ -179,8 +179,11 @@ cluster:
 - **Devices.** A device may connect to any relay, for example through a
   load balancer. Any relay but its user's home refuses its registration
   with `wrong_relay`, naming the home's `addr`. `sdk.Register` connects
-  there and keeps using it; if the home cannot be reached, it asks the
-  load balancer's address again.
+  there and keeps using it; if the home cannot be reached for 15 s, it
+  asks the load balancer's address again. (Asking at once made every
+  device of a restarting relay cost another relay a handshake per retry
+  for nothing: 47,000 around a 10 s outage of a relay with 10,000 devices,
+  [load-tests.md](load-tests.md#results).)
 - **The platform.** It may open its streams on any relay too. A listing
   or an OPEN for a user's services away from the user's home is refused
   with `wrong_relay`. The SDK's `Client` opens the stream on the home,
@@ -204,6 +207,16 @@ cluster:
   (retryable). A StatefulSet restarts the pod under the same name, so
   the same users come back to it. To move them away for good, remove the
   member and reload everywhere.
+- **A relay back.** All its devices reconnect to it. They come back
+  spread out (the SDK waits a random moment of up to a second after a
+  lost connection or a GOAWAY, then backs off with jitter), and the relay
+  admits them at `limits.handshakes_per_second` (500 per CPU by
+  default), closing the rest before TLS: recovery takes devices / rate
+  seconds and a few more for the clients' backoff (14 s for 9,900
+  devices on 2 CPUs after a restart, 24 s for 15,000 arriving at once),
+  while the sessions already open keep most of the CPU
+  ([load-tests.md](load-tests.md#reconnect-storms)). A membership change sends the
+  moved users' devices to their new home the same way.
 - **Global registrations stay per relay.** A service registering a
   global name is registered on the relay it reached; register it with
   every relay.
@@ -237,7 +250,7 @@ or host.
 |---|---|---|---|
 | `relayd_build_info` | gauge | `version`, `goversion` | always 1 |
 | `relayd_connections_active` | gauge | | admitted client connections |
-| `relayd_connections_total` | counter | `result` = `accepted`, `rejected_limit`, `rejected_ip_limit` | admission decisions |
+| `relayd_connections_total` | counter | `result` = `accepted`, `rejected_limit`, `rejected_ip_limit`, `rejected_handshake_rate` | admission decisions, before TLS |
 | `relayd_handshake_failures_total` | counter | `reason` = `tls`, `timeout`, `version`, `protocol`, `unauthorized`, `forbidden` (a refused registration), `closed`, `connection_limit` (a quota), `wrong_relay` (a device sent to its home relay) | failed client handshakes |
 | `relayd_sessions_evicted_total` | counter | `reason` = `credential_expired`, `credential_revoked`, `wrong_relay` | sessions relayd ended before the client did |
 | `relayd_accept_errors_total` | counter | | transient accept errors (e.g. `EMFILE`) |
@@ -256,6 +269,9 @@ or host.
 | `relayd_tls_cert_expiry_timestamp_seconds` | gauge | `role` | certificate `NotAfter` |
 | `relayd_buffered_bytes` | gauge | | bytes in receive queues (the budget in use) |
 | `relayd_goroutines` | gauge | | goroutine count |
+| `relayd_cpu_seconds_total` | counter | | CPU time used, user and system (not on Windows) |
+| `relayd_heap_live_bytes` | gauge | | heap still in use after the last garbage collection: what keeps growing on a leak |
+| `relayd_memory_bytes` | gauge | | memory the Go runtime holds from the system, about the resident set |
 | `relayd_logs_suppressed_total` | counter | `source` = `ingress`, `stream`, `http`, `egress`, `tracing` | log lines dropped by rate limiting |
 | `relayd_trace_spans_total` | counter | `result` = `exported`, `queue_full`, `export_failed` | finished sampled spans; only with tracing enabled |
 | `relayd_http_requests_total` | counter | `code` (HTTP status) | the HTTP edge's responses, refusals included; `499` when the client left first |
@@ -274,6 +290,13 @@ Suggested alerts:
 - a rising rate of `relayd_streams_total{result=~"target_.*"}`;
 - `relayd_buffered_bytes` near `max_buffered_bytes`;
 - `relayd_accept_errors_total` increasing;
+- `relayd_connections_total{result="rejected_handshake_rate"}` rising for
+  longer than a restart's recovery (devices / `handshakes_per_second`):
+  the rate is too low for the reconnects, or the relay is being flooded;
+- `relayd_heap_live_bytes` or `relayd_goroutines` growing while
+  `relayd_connections_active` is flat: a leak;
+- on handshake failures, leave `reason="wrong_relay"` out: with several
+  relays behind a load balancer most first contacts are redirects;
 - certificate expiry within 7 days;
 - with tracing, `relayd_trace_spans_total{result!="exported"}` rising:
   the collector is down or too slow, and traces are incomplete;
@@ -319,30 +342,56 @@ their fields and the rate limits are described in
 ## Capacity and tuning
 
 - **Memory.** Budget per process:
-  - **Connections:** about 75 KiB per idle authenticated connection,
-    client or upstream, measured with mTLS. Before authentication a
-    connection costs about 14 KiB before TLS and 54 KiB after it
+  - **Connections:** about 60 KiB per idle authenticated connection,
+    client or upstream (57 KiB measured for a device with a signed
+    token). Before authentication a connection costs about 14 KiB before
+    TLS and 42 KiB after it
     ([ingress-and-auth.md](ingress-and-auth.md#server-side-handshakeserver)).
+    At scale, in the load tests, 10,000 devices on a relay had about
+    215 MiB of live heap; the runtime held 740 MiB in all, with
+    goroutine stacks and the garbage that `GOMEMLIMIT` lets accumulate,
+    and the kernel about 4 KiB per connection
+    ([load-tests.md](load-tests.md#scale)).
   - **Buffered data:** `max_buffered_bytes` caps everything waiting in
     receive queues. A forwarded stream buffers at most one window plus
     one frame per direction on each leg.
   - **Streams:** goroutines, 4 per forwarded stream.
   - **Control frames:** bounded at 8 MiB per connection, in practice tiny.
 
-  Keep `max_connections` × 75 KiB + `max_buffered_bytes` + the streams
+  Keep `max_connections` × 60 KiB + `max_buffered_bytes` + the streams
   well below `GOMEMLIMIT`, and `GOMEMLIMIT` at about 80% of the
   container's memory limit, because the cgroup also charges kernel
-  socket buffers. The Kubernetes example: 5,000 × 75 KiB ≈ 370 MiB, plus
+  socket buffers. The Kubernetes example: 5,000 × 60 KiB ≈ 300 MiB, plus
   256 MiB of buffers, under an 800 MiB `GOMEMLIMIT` in a 1 GiB pod. For
   more connections, add replicas rather than raising one pod's limits
-  alone.
+  alone. A relay whose devices rotate their tokens holds two
+  connections per rotating device for a moment.
 - **Window size.** For one stream to reach throughput T over a path with
   round-trip time R, `stream_window_bytes` must be at least T × R. The
   1 MiB default sustains about 100 MB/s at 10 ms.
 - **Goroutines.** About 3 per connection (read loop, writer, keepalive)
   and 4 per forwarded stream (handler, two pumps, watcher).
+- **CPU.** A new connection costs about 0.3 ms of CPU (TLS and a signed
+  token's verification), so a CPU completes about 3,000 a second;
+  `handshakes_per_second` defaults to 500 per CPU. 10,000 idle devices
+  cost about 0.08 CPU in keepalives. A CPU limit, if any, should be at
+  least 2: under a limit of one, Go still runs two threads (`GOMAXPROCS`
+  is at least 2), and the kernel throttles the container whenever both
+  are busy (the Kubernetes example sets a request and no limit). In
+  a reconnect storm on one CPU, with the handshake rate, it was
+  throttled 24 times for about 50 ms each, and the calls waited as long
+  ([load-tests.md](load-tests.md#reconnect-storms)).
 - **File descriptors.** Allow at least `max_connections` + upstream
   connections (targets × endpoints × `max_conns`) + a margin.
+- **Connections per source address.** One source address reaches one
+  relay address through at most its ephemeral ports: 28,232 connections
+  with Linux's default range (32768–60999), about 64,000 at most.
+  Devices each have their own address, so this limit applies only where
+  one address opens the connections for many: a load balancer that
+  proxies connections instead of passing them through, a NAT, or a load
+  generator ([load-tests.md](load-tests.md#the-setup)). To go beyond it,
+  give such a balancer several source addresses, or keep the client
+  addresses (pass-through).
 - **Upstream capacity.** A target can carry
   endpoints × `max_conns` × the target's announced `max_streams`
   concurrent streams before clients see `target_busy`.
@@ -362,6 +411,7 @@ their fields and the rate limits are described in
 | a device or client is disconnected right after a reload | a revocation matches it, or its token, issuer or signing key was removed | `credential revoked; closing the session` with `err` |
 | `wrong_relay` keeps coming back, or a device moves back and forth | relays disagree on `cluster.members` (a reload missing somewhere), or a member's `addr` is wrong | `cluster_members` in each relay's `config reloaded`; `relayd_streams_total{result="wrong_relay"}` ([Several relays](#several-relays)) |
 | all of one user's devices are unavailable, other users' fine | their home relay is down, or unreachable at its `addr` | the home named in the `wrong_relay` refusals; that relay's health |
+| devices take long to come back after a relay restart | they are admitted at `handshakes_per_second`; recovery takes about devices / rate | `relayd_connections_total{result="rejected_handshake_rate"}`; raise the rate if `relayd_cpu_seconds_total` leaves room |
 | devices drop their connection every hour or so | expected: a session ends with its token (`credential expired; draining the session`). Without a `TokenSource`, the SDK reconnects with the same, expired token and is refused | give the SDK a `TokenSource` ([sdk.md](sdk.md#short-lived-tokens)) |
 | TLS failures | the client trusts the wrong CA, relayd's certificate lacks the name the client checks, or, under `require_client_cert`, the client sent no certificate or one the CA did not sign | `reason="tls"`; the client's verification error or TLS alert |
 | `forbidden` | allow-lists or ACL; or a message changed `target`/`agent_id`, or used an unlisted method | `stream rejected` / `stream closed` with `result=forbidden*` |

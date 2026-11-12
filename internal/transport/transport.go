@@ -79,10 +79,13 @@ const writeChunk = 64 << 10
 // into one write.
 const smallPayload = 16 << 10
 
-// readBufSize is the read buffer. TLS hands over at most one record (16
-// KiB of plaintext) per read, so a larger buffer would save no reads on
-// TLS connections; large payloads bypass the buffer anyway.
-const readBufSize = 16 << 10
+// readBufSize is the read buffer, held for the life of the connection.
+// Most connections are idle devices, for which it was half the live heap
+// at 16 KiB (docs/load-tests.md). 4 KiB still batches many small frames
+// per read; TLS keeps the rest of a record in its own buffer, and a
+// payload larger than this bypasses it. Measured: the same throughput as
+// 16 KiB for 512 B and 64 KiB messages.
+const readBufSize = 4 << 10
 
 type conn struct {
 	raw    net.Conn

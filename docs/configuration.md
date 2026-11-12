@@ -272,6 +272,7 @@ All three are reloadable, as are the registration rules. See
 |---|---|---|
 | `max_connections` | 10,000 | concurrent client connections; must be finite outside `dev_mode`. The HTTP edge has its own count against the same number |
 | `max_connections_per_ip` | off | per client IP; usually off behind a load balancer |
+| `handshakes_per_second`, `handshakes_burst` | 500 per CPU (`GOMAXPROCS`), a tenth of a second's worth | new connections per second, before TLS; past it a connection is closed at once, and clients retry with backoff. Bounds the CPU a reconnecting crowd takes from the open sessions ([ingress-and-auth.md](ingress-and-auth.md#handshake-rate)). The effective values are in the `relayd listening` log line |
 | `max_streams_per_session` | 100 | concurrent streams a client may open per connection, announced in HELLO_ACK; requests per HTTP/2 connection on the HTTP edge |
 | `max_payload_bytes` | 16 MiB | largest message relayd accepts (at most 1 GiB), announced in HELLO_ACK; also the largest HTTP request body, and the largest one-message answer, event or line from an HTTP target |
 | `stream_window_bytes` | 1 MiB | initial per-stream flow-control window (at least 16 KiB), announced in HELLO_ACK |

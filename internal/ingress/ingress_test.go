@@ -149,3 +149,68 @@ func TestNewSessionsAreRechecked(t *testing.T) {
 		t.Fatalf("%d sessions evicted", n)
 	}
 }
+
+// New handshakes are rate limited before any work: past the burst a
+// connection is closed at once, and the bucket refills with time.
+func TestHandshakeRate(t *testing.T) {
+	ln, err := transport.Listen("127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := metrics.NewRelay("test", nil)
+	tokens, _ := auth.NewTokenStore(nil)
+	srv := New(Options{Authenticator: tokens, HandshakeRate: 5, HandshakeBurst: 2, Metrics: m,
+		Handler: session.HandlerFunc(func(context.Context, *session.Session, *session.Stream) {})})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = srv.Serve(ctx, ln) }()
+	cctx, ccancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer ccancel()
+	connect := func() error {
+		conn, err := transport.Dial(cctx, ln.Addr().String(), time.Second)
+		if err != nil {
+			return err
+		}
+		t.Cleanup(func() { _ = conn.Close() })
+		_, err = handshake.Client(cctx, conn, protocol.Hello{}, time.Second)
+		return err
+	}
+	for i := range 2 {
+		if err := connect(); err != nil {
+			t.Fatalf("handshake %d, within the burst: %v", i+1, err)
+		}
+	}
+	var he *handshake.Error
+	if err := connect(); !errors.As(err, &he) {
+		t.Fatalf("a handshake past the burst must be closed, got %v", err)
+	}
+	if n := m.ConnectionsTotal.With("rejected_handshake_rate").Value(); n != 1 {
+		t.Fatalf("rejected_handshake_rate = %d, want 1", n)
+	}
+	if n := srv.ActiveConns(); n != 2 {
+		t.Fatalf("%d connections active, want the 2 admitted: a refused one takes no slot", n)
+	}
+	time.Sleep(300 * time.Millisecond) // 1.5 tokens at 5 per second
+	if err := connect(); err != nil {
+		t.Fatalf("after the bucket refilled: %v", err)
+	}
+}
+
+// Without a burst, the bucket holds a tenth of a second's worth, at least
+// one: the handshakes a burst admits run at once (docs/load-tests.md).
+func TestHandshakeBurstDefault(t *testing.T) {
+	now := time.Now()
+	for _, c := range []struct {
+		rate float64
+		want int
+	}{{1000, 100}, {5, 1}} {
+		s := &Server{opts: Options{HandshakeRate: c.rate}}
+		n := 0
+		for s.takeHandshake(now) {
+			n++
+		}
+		if n != c.want {
+			t.Errorf("rate %v: %d handshakes at once, want %d", c.rate, n, c.want)
+		}
+	}
+}

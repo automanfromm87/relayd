@@ -1,0 +1,66 @@
+# Load tests (docs/load-tests.md): three relays in one cluster and the
+# load generator beside them on one network, driven by
+# scripts/loadtest.sh. For tests only.
+#
+# Keys: a relay gets only the CA certificate, its own certificate and key,
+# and the load test's public JWK Set. The load test's signing key is
+# generated inside the loadgen container, on a tmpfs, and is gone with
+# it: certs/ca.key and certs/issuer.key are never mounted.
+#
+# Each relay has 2 CPUs (RELAY_CPUS) and 1.5 GiB (RELAY_MEMORY, with
+# RELAY_GOMEMLIMIT at about 80% of it), so that a relay, not the machine,
+# is what a test saturates. RELAY_CONFIG replaces relayd.yaml. Admin
+# ports (metrics, pprof) are published on 127.0.0.1 only. Compose Spec
+# subset, as in docker-compose.yml.
+x-relay: &relay
+  build:
+    context: ../..
+    dockerfile: deploy/loadtest/Dockerfile
+  image: localhost/relayd-loadtest:latest
+  command: ["/usr/local/bin/relayd", "-config", "/etc/relayd/config.yaml"]
+  cpus: ${RELAY_CPUS:-2}
+  mem_limit: ${RELAY_MEMORY:-1536m}
+  environment:
+    GOMEMLIMIT: ${RELAY_GOMEMLIMIT:-1200MiB} # ~80% of mem_limit, as in deploy/k8s
+  ulimits:
+    nofile: {soft: 200000, hard: 200000}
+  volumes:
+    - ${RELAY_CONFIG:-./relayd.yaml}:/etc/relayd/config.yaml:ro
+    - ../../certs/ca.crt:/etc/relayd/certs/ca.crt:ro
+    - ../../certs/relayd.crt:/etc/relayd/certs/relayd.crt:ro
+    - ../../certs/relayd.key:/etc/relayd/certs/relayd.key:ro
+    - ../../certs/relayd-client.crt:/etc/relayd/certs/relayd-client.crt:ro
+    - ../../certs/relayd-client.key:/etc/relayd/certs/relayd-client.key:ro
+    - ../../certs/loadtest.jwks.json:/etc/relayd/certs/loadtest.jwks.json:ro
+
+services:
+  relay1:
+    <<: *relay
+    container_name: lt-relay1
+    hostname: relay1
+    ports: ["127.0.0.1:9191:9090"]
+  relay2:
+    <<: *relay
+    container_name: lt-relay2
+    hostname: relay2
+    ports: ["127.0.0.1:9192:9090"]
+  relay3:
+    <<: *relay
+    container_name: lt-relay3
+    hostname: relay3
+    ports: ["127.0.0.1:9193:9090"]
+
+  # Runs loadgen processes (podman exec), the devices and the platform.
+  loadgen:
+    image: localhost/relayd-loadtest:latest
+    container_name: lt-loadgen
+    command: ["sleep", "infinity"]
+    tmpfs: ["/keys"]
+    ulimits:
+      nofile: {soft: 400000, hard: 400000}
+    # One source address opens at most one connection per local port to a
+    # relay: Linux's default range (32768-60999) stops at 28,232.
+    sysctls:
+      net.ipv4.ip_local_port_range: "1024 65535"
+    volumes:
+      - ../../certs/ca.crt:/etc/relayd/certs/ca.crt:ro

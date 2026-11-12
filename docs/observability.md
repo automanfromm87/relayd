@@ -297,6 +297,7 @@ complete the picture above:
 | `relayd_logs_suppressed_total{source}` | log lines dropped by the rate limits above |
 | `relayd_sessions_evicted_total{reason}` | sessions relayd ended early: a credential expired or revoked, a device sent to its user's new home |
 | `relayd_trace_spans_total{result}` | exported and dropped spans |
+| `relayd_cpu_seconds_total`, `relayd_heap_live_bytes`, `relayd_memory_bytes`, `relayd_goroutines` | the process itself: CPU, the heap live after a collection (it grows on a leak), memory held, goroutines |
 | `relayd_http_requests_total{code}`, `relayd_http_upstream_responses_total{target,code}` | HTTP statuses at the edge and from HTTP targets, the `http_status` of the logs |
 
 ## Using it from applications

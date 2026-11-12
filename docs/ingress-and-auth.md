@@ -29,12 +29,41 @@ can make the relay do. Limits are therefore checked right after `accept`:
 |---|---|---|---|
 | concurrent connections | `limits.max_connections` | 10,000; must be finite outside `dev_mode` | `relayd_connections_total{result="rejected_limit"}` |
 | concurrent connections per client IP | `limits.max_connections_per_ip` | off | `relayd_connections_total{result="rejected_ip_limit"}` |
+| new handshakes per second | `limits.handshakes_per_second`, `limits.handshakes_burst` | 500 per CPU (`GOMAXPROCS`), burst a tenth of a second's worth | `relayd_connections_total{result="rejected_handshake_rate"}` |
 
-A rejected connection is closed immediately. Admitted connections count
-as `result="accepted"`, and `relayd_connections_active` tracks the live
+A rejected connection is closed immediately, and takes nothing: no
+connection slot, no handshake token. Admitted connections count as
+`result="accepted"`, and `relayd_connections_active` tracks the live
 ones. The per-IP limit is off by default: behind an L4 load balancer
 every client shares the balancer's address, and relayd does not speak the
 PROXY protocol yet.
+
+### Handshake rate
+
+The handshake rate is a token bucket over every new connection: a TLS
+handshake and a signed token's verification cost about 0.3 ms of CPU
+([load-tests.md](load-tests.md#results)), so a CPU completes about 3,000
+a second, and 500 a second takes a sixth of it. Its purpose is the
+crowd that reconnects at once: the devices of a relay that restarted,
+or of users whose home moved to this relay. Without it they take every
+CPU while they connect: in the load tests, 15,000 devices at once held
+both CPUs of a relay for 2 s, and the calls on its open sessions waited
+up to 1.8 s ([load-tests.md](load-tests.md#reconnect-storms)). With it,
+the rest is closed before TLS, and clients come back with their
+backoff: the SDK's `Register` does
+([sdk.md](sdk.md#registering-a-service)), and a `Client`'s open fails
+with a retryable error. A relay with N devices is whole again after
+N / rate seconds and a few more for the clients' backoff (24 s for
+those 15,000 at 1,000 a second); raise the rate for faster recovery at
+the cost of the open sessions' latency while it lasts. The burst is a
+tenth of a second's worth because the handshakes it admits run at
+once: a second's worth held every CPU for about 150 ms. The bucket
+starts full. The rate covers the native listener; the HTTP edge, whose
+clients are few and long-lived, has its connection limit only.
+`GOMAXPROCS` follows a container's CPU limit, rounded up and at least 2
+(a relay limited to one CPU admits 1,000 a second); without a limit it
+is the machine's CPU count, so a pod without a CPU limit should set the
+rate for the CPU it is sure to get (the Kubernetes example does).
 
 ### Accept errors never stop the server
 
@@ -104,13 +133,13 @@ bound what a peer can make the relay allocate for frames: a 4 KiB header
 and an 8 KiB payload. A prefix declaring a 16 MiB HELLO is rejected from
 its 12 bytes alone (`TestRegressionPreAuthAllocationBounded`). Every
 connection still has a fixed cost. Measured as relayd's RSS growth with
-2,000 idle connections, mTLS on (Apple Silicon, Go 1.27.3):
+2,000 idle connections (Apple Silicon, Go 1.27.3):
 
 | Connection state | Per connection |
 |---|---|
-| TCP only, TLS not started | about 14 KiB: a goroutine and TLS state; the 16 KiB read buffer is allocated on the first read |
-| TLS done, no HELLO yet | about 54 KiB: TLS record buffers and the read buffer |
-| authenticated, idle session | about 74 KiB: also the session's writer and keepalive goroutines |
+| TCP only, TLS not started | about 14 KiB: a goroutine and TLS state; the 4 KiB read buffer is allocated on the first read |
+| TLS done, no HELLO yet | about 42 KiB: TLS record buffers and the read buffer (54 KiB measured with mTLS and the former 16 KiB read buffer) |
+| authenticated, idle session | about 57 KiB for a device with a signed token: also the session's writer and keepalive goroutines (70 KiB with a 16 KiB read buffer; 74 KiB measured earlier with mTLS) |
 
 The handshake deadline bounds how long the first two states last. The
 connection limits (`max_connections`, `max_connections_per_ip`) bound how

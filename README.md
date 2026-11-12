@@ -422,6 +422,11 @@ The SDK:
   - `make check` runs gofmt, vet and the race tests;
   - `make fuzz` fuzzes the decoder, and `scripts/smoke.sh` tests the real
     binaries;
+  - `scripts/loadtest.sh` runs a cluster of three relays and a load
+    generator in containers, for scale, soak and fault tests; its
+    results so far (30,000 devices, restarts, crashes, a frozen relay,
+    reconnect storms of up to 30,000 devices at once, a soak) are in
+    [docs/load-tests.md](docs/load-tests.md);
   - every defect from the production-readiness audit and the concurrency
     review is pinned by a named regression test.
 
@@ -531,9 +536,15 @@ result has been written back into its decision record.
   rather than refreshing early (`Register` does refresh early);
   delegation is native-protocol only, so HTTP clients act as themselves.
 - **Several relays:** a user's services live on the user's home relay,
-  so they are unavailable while it is down; every relay needs an address
-  clients can reach. Global registrations are still per relay, and there
-  is no shared state (D14).
+  so they are unavailable while it is down, and a relay that comes back
+  admits its devices at its handshake rate (about 14 s for 10,000
+  devices on 2 CPUs); every relay needs an address clients can reach.
+  Global registrations are still per relay, and there is no shared state
+  (D14).
+- **Load tests:** on one machine, at most 30,000 devices on three relays
+  of 2 CPUs each, 40,000 on one relay, and a soak of an hour; not yet at
+  a target scale on real machines
+  ([docs/load-tests.md](docs/load-tests.md#not-covered)).
 - **Revocation:** no CRL or OCSP; use short-lived certificates and
   tokens.
 - **Per-IP limits:** behind an L4 load balancer they see the balancer's

@@ -76,6 +76,14 @@ type Options struct {
 	// unlimited. Excess connections are closed before any TLS work.
 	MaxConns      int
 	MaxConnsPerIP int
+	// HandshakeRate and HandshakeBurst bound how many handshakes start
+	// per second (a token bucket): when a relay restarts, or many users
+	// move to it, their devices reconnect together, and the TLS work must
+	// not starve the sessions already open. Connections past it are
+	// closed before any TLS work; clients retry with backoff. Zero is
+	// unlimited; a zero burst is a tenth of a second's worth.
+	HandshakeRate  float64
+	HandshakeBurst int
 	// Quotas bound connections and registrations per identity, once it is
 	// authenticated: the handshake fails with connection_limit.
 	Quotas Quotas
@@ -107,6 +115,8 @@ type Server struct {
 	sessions map[*session.Session]*live
 	perIP    map[string]int
 	active   int
+	tokens   float64           // handshakes the rate allows now
+	refilled time.Time         // when tokens was last refilled
 	users    map[string]*usage // signed-token users
 	devices  map[string]int    // user and device
 	subjects map[string]int    // other identities
@@ -363,19 +373,49 @@ func hostOf(a net.Addr) string {
 	return a.String()
 }
 
+// admit decides whether a new connection may start its handshake, and
+// returns why not. A refused connection takes nothing: not a slot, not a
+// handshake token.
 func (s *Server) admit(ip string) string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.opts.MaxConns > 0 && s.active >= s.opts.MaxConns {
+	switch {
+	case s.opts.MaxConns > 0 && s.active >= s.opts.MaxConns:
 		return "rejected_limit"
-	}
-	if s.opts.MaxConnsPerIP > 0 && s.perIP[ip] >= s.opts.MaxConnsPerIP {
+	case s.opts.MaxConnsPerIP > 0 && s.perIP[ip] >= s.opts.MaxConnsPerIP:
 		return "rejected_ip_limit"
+	case !s.takeHandshake(time.Now()):
+		return "rejected_handshake_rate"
 	}
 	s.active++
 	s.perIP[ip]++
 	s.opts.Metrics.ConnectionsActive.With().Inc()
 	return ""
+}
+
+// takeHandshake takes a token for one handshake, if the rate has one. The
+// bucket starts full: a relay that just started takes a burst at once.
+// Caller holds s.mu.
+func (s *Server) takeHandshake(now time.Time) bool {
+	rate := s.opts.HandshakeRate
+	if rate <= 0 {
+		return true
+	}
+	burst := float64(s.opts.HandshakeBurst)
+	if burst <= 0 {
+		burst = max(1, rate/10)
+	}
+	if s.refilled.IsZero() {
+		s.tokens = burst
+	} else {
+		s.tokens = min(burst, s.tokens+now.Sub(s.refilled).Seconds()*rate)
+	}
+	s.refilled = now
+	if s.tokens < 1 {
+		return false
+	}
+	s.tokens--
+	return true
 }
 
 func (s *Server) release(ip string) {

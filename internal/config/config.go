@@ -19,6 +19,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -354,6 +355,10 @@ type Limits struct {
 	MaxConnectionsPerDevice  int `json:"max_connections_per_device"`
 	MaxRegistrationsPerUser  int `json:"max_registrations_per_user"`
 	MaxConnectionsPerSubject int `json:"max_connections_per_subject"`
+	// New handshakes per second, before any TLS work
+	// (docs/ingress-and-auth.md#handshake-rate).
+	HandshakesPerSecond float64 `json:"handshakes_per_second"`
+	HandshakesBurst     int     `json:"handshakes_burst"`
 }
 
 // Timeouts in seconds. See the package doc for 0 and negatives.
@@ -506,6 +511,17 @@ func (l Limits) RegistrationsPerUser() int { return count(l.MaxRegistrationsPerU
 // ConnectionsPerSubject bounds the connections of any other identity.
 // Off by default: a static token is often shared by many processes.
 func (l Limits) ConnectionsPerSubject() int { return count(l.MaxConnectionsPerSubject, 0) }
+
+// HandshakesRate bounds how many handshakes start per second, and in a
+// burst. Default 500 per second per CPU (GOMAXPROCS), about a sixth of
+// what a CPU completes, so that a reconnecting crowd leaves the open
+// sessions most of the CPU. The burst defaults to a tenth of a second's
+// worth: the handshakes a burst admits run at once, and a second's worth
+// held every CPU for about 150 ms (docs/load-tests.md#reconnect-storms).
+func (l Limits) HandshakesRate() (float64, int) {
+	r := rate(l.HandshakesPerSecond, 500*float64(runtime.GOMAXPROCS(0)))
+	return r, count(l.HandshakesBurst, max(1, int(r/10)))
+}
 func (l Limits) StreamsPerSession() int {
 	return count(l.MaxStreamsPerSession, protocol.DefaultMaxStreams)
 }

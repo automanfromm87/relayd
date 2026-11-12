@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -128,9 +129,20 @@ func TestDurationConvention(t *testing.T) {
 	if to.Idle() != 0 || to.KeepaliveInterval() != 7*time.Second || to.Write() != 15*time.Second {
 		t.Fatalf("0 = default, negative = disabled: %v %v %v", to.Idle(), to.KeepaliveInterval(), to.Write())
 	}
-	l := Limits{StreamOpensPerSecond: -1, MaxBufferedBytes: -1}
+	l := Limits{StreamOpensPerSecond: -1, MaxBufferedBytes: -1, HandshakesPerSecond: -1}
 	if r, _ := l.OpensRate(); r != 0 || l.BufferedBytes() != 0 {
 		t.Fatal("negative disables limits")
+	}
+	if r, _ := l.HandshakesRate(); r != 0 {
+		t.Fatalf("handshakes_per_second -1 must be unlimited, got %v", r)
+	}
+	// The handshake rate scales with the CPUs by default; the burst is a
+	// tenth of a second's worth.
+	if r, burst := (Limits{}).HandshakesRate(); r != 500*float64(runtime.GOMAXPROCS(0)) || burst != int(r/10) {
+		t.Fatalf("default handshake rate %v, burst %d", r, burst)
+	}
+	if r, burst := (Limits{HandshakesPerSecond: 50, HandshakesBurst: 7}).HandshakesRate(); r != 50 || burst != 7 {
+		t.Fatalf("handshake rate %v, burst %d, want 50 and 7", r, burst)
 	}
 	tr := TracingConfig{}
 	if tr.Ratio() != 1 || tr.Service() != "relayd" || tr.Timeout() != 10*time.Second {

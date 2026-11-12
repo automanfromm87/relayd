@@ -6,6 +6,7 @@ package app
 // the slot frees when a connection closes.
 
 import (
+	"errors"
 	"testing"
 	"time"
 
@@ -118,5 +119,26 @@ func TestQuotaPerSubject(t *testing.T) {
 	wantSDKCode(t, "a third connection of one subject", err, sdk.CodeConnectionLimit)
 	if _, err := dialAs(t, addr, "other-token"); err != nil {
 		t.Fatalf("another subject: %v", err)
+	}
+}
+
+// limits.handshakes_per_second reaches the listener: past the burst, a
+// connection is closed before TLS, and the client sees relayd unavailable.
+func TestHandshakeRateFromConfig(t *testing.T) {
+	cfg := baseConfig(map[string]string{"static": "127.0.0.1:1"})
+	cfg.Limits.HandshakesPerSecond, cfg.Limits.HandshakesBurst = 0.1, 2
+	r := startApp(t, cfg)
+	addr := r.Addr().String()
+	for range 2 {
+		if _, err := dialAs(t, addr, clientToken); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, err := dialAs(t, addr, clientToken)
+	if !errors.Is(err, sdk.ErrUnavailable) || !sdk.Retryable(err) {
+		t.Fatalf("a connection past the handshake burst: %v, want a retryable unavailable", err)
+	}
+	if n := r.Metrics.ConnectionsTotal.With("rejected_handshake_rate").Value(); n != 1 {
+		t.Fatalf("rejected_handshake_rate = %d, want 1", n)
 	}
 }

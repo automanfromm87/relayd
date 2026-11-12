@@ -551,7 +551,25 @@ items get prototypes only, no production code.
     when a connection closes. Before them, one user, or one leaked token,
     could hold every connection up to `max_connections`. The per-subject
     quota is off by default because a static token is often shared by
-    many processes ([ingress-and-auth.md](ingress-and-auth.md#quotas)).
+    many processes ([ingress-and-auth.md](ingress-and-auth.md#quotas));
+  - **new handshakes per second**, before TLS: a token bucket, 500 per
+    CPU by default, whose excess is closed at once
+    ([ingress-and-auth.md](ingress-and-auth.md#handshake-rate)). A
+    handshake costs about 0.3 ms of CPU; the crowd that reconnects after
+    a restart would otherwise take every CPU from the open sessions. In
+    the load tests, 15,000 devices at once without it held a relay's 2
+    CPUs for 2 s and delayed its open sessions' calls by up to 1.8 s;
+    with it, by at most tens of milliseconds, and the crowd took 24 s
+    instead of 3 s ([load-tests.md](load-tests.md#reconnect-storms)).
+    Closing a connection over the rate costs about 11 µs. The burst is a
+    tenth of a second's worth, because what it admits runs at once: at a
+    second's worth the calls waited 123 ms, at a tenth 31 ms.
+    Rejected: pausing accept, which leaves the crowd in the listen
+    backlog without an error but wastes the TLS work on every client
+    that gave up waiting (4,097 at once after a relay was frozen in the
+    load tests); and bounding handshakes in flight, which adapts to the
+    CPU but caps far clients (a handshake holds its slot for two round
+    trips) and is easier for a slow client to fill.
 
 ## D13 · Observability without leaks [implemented]
 
@@ -649,6 +667,16 @@ items get prototypes only, no production code.
     sends each moved device GOAWAY `wrong_relay` with the new address,
     and `Register` registers there, new connection first; the platform's
     next call to the old home is redirected;
+  - **reconnect storms:** all the devices of a relay that restarts come
+    back to that same relay. relayd admits them at the handshake rate
+    (D12) and closes the rest before TLS; `Register` waits a random
+    moment of up to a second after a lost connection or a GOAWAY, backs
+    off with jitter after a failure, dials an unreachable home again
+    for 15 s before asking `Addr`, and spreads its token rotations so
+    that devices that came back together do not rotate together. Asking `Addr` at once had every
+    retry of every device cost another relay a handshake only to name
+    the same home: 47,000 around a 10 s outage of a relay with 10,000
+    devices, none with the grace ([load-tests.md](load-tests.md#results));
   - **why:** relayd stays the only one that computes homes, so the hash
     or the membership can change without changing clients; there is no
     shared state, directory or relay-to-relay traffic; rendezvous hashing
@@ -658,6 +686,9 @@ items get prototypes only, no production code.
   - a user's services live on one relay: while it is down, they are
     unavailable until it comes back (a StatefulSet restarts it under the
     same name) or leaves the membership;
+  - a relay that comes back takes about devices / handshake rate to be
+    whole again (14 s for 10,000 devices on 2 CPUs), which keeps the
+    CPU for the sessions already open;
   - a device connects twice the first time (a redirect), and every relay
     needs an address of its own that clients can reach, in its
     certificate;
@@ -675,5 +706,9 @@ items get prototypes only, no production code.
   - **hashing in the clients:** every client would need the membership,
     and a change would reach them late.
 - **Open:** shared state (global registrations included), a directory,
-  weighted members, moving users away from a relay before it stops.
+  weighted members, moving users away from a relay before it stops,
+  pacing the GOAWAYs of a membership change (the moved devices now reach
+  their new home together, and its handshake rate spreads them), and
+  spreading `Register`'s retries over their whole backoff, so that the
+  devices a relay refused together do not come back in waves.
   Details: [operations.md](operations.md#several-relays).

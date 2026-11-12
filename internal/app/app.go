@@ -190,10 +190,12 @@ func New(cfg *config.Config, version string, logger *slog.Logger, level *slog.Le
 		Tracer:      tracer,
 	})
 	a.relay.SetCluster(members)
+	handshakes, handshakesBurst := cfg.Limits.HandshakesRate()
 	a.ingress = ingress.New(ingress.Options{
 		Authenticator: a.creds, Handler: a.relay, Registry: registry{a}, HandshakeTimeout: t.Handshake(),
 		Settings: settings, Session: sessCfg,
 		MaxConns: cfg.Limits.Connections(), MaxConnsPerIP: cfg.Limits.ConnectionsPerIP(),
+		HandshakeRate: handshakes, HandshakeBurst: handshakesBurst,
 		Quotas: ingress.Quotas{
 			PerUser: cfg.Limits.ConnectionsPerUser(), PerDevice: cfg.Limits.ConnectionsPerDevice(),
 			RegistrationsPerUser: cfg.Limits.RegistrationsPerUser(), PerSubject: cfg.Limits.ConnectionsPerSubject(),
@@ -432,6 +434,9 @@ func (a *App) Run(ctx context.Context) error {
 	args := []any{"addr", a.ln.Addr().String(), "version", a.version, "tls", a.ingressTLS != nil,
 		"egress_tls", a.egressTLS != nil, "targets", names, "registration_rules", len(a.cfg.Registration),
 		"admin", a.cfg.Admin.Addr, "dev_mode", a.cfg.DevMode, "tracing", a.exporter != nil, "http", httpAddr}
+	if r, burst := a.cfg.Limits.HandshakesRate(); r > 0 {
+		args = append(args, "handshakes_per_second", r, "handshakes_burst", burst)
+	}
 	if m := a.members.Load(); m != nil {
 		args = append(args, "cluster_self", m.Self().ID, "cluster_members", m.Len())
 	}

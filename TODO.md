@@ -28,7 +28,7 @@ SDK（relayd/sdk，docs/sdk.md）
 
 L6 Ingress：接入与认证（docs/ingress-and-auth.md）
 
-- 准入在 TLS 之前：全局连接上限（默认 10000）和每 IP 上限。accept 出错（比如文件描述符耗尽）会退避重试，进程不退出。
+- 准入在 TLS 之前：全局连接上限（默认 10000）、每 IP 上限和握手速率（默认每个 CPU 每秒 500 次，超出的连接不做 TLS 直接关闭）。accept 出错（比如文件描述符耗尽）会退避重试，进程不退出。
 - 握手：显式 TLS 握手加 HELLO / HELLO_ACK，全程有截止时间（默认 5 秒）。认证前的帧上限是 4 KiB 头、8 KiB 载荷。
 - 认证：
   - token 只存 SHA-256 摘要，可以热更新和轮换。
@@ -98,12 +98,12 @@ Transport：传输（docs/transport.md）
 - 连接：在 net.Conn 上做分帧 I/O，支持 TCP 明文或 TLS。TLS 握手显式进行、带截止时间，不在 accept 循环里做。
 - 写：一把写锁串行化，等锁时尊重 ctx。载荷 ≤16 KiB 的小帧，头和载荷合并成一次写；大帧按 64 KiB 分块写。
 - 写进度超时（默认 15 秒）：一直没有进展就断开，慢客户端拖不住写方。
-- 读：16 KiB 缓冲，第一次读时才分配。记录最后一次收到字节的时间，keepalive 靠它判断对方还活着。
+- 读：4 KiB 缓冲，第一次读时才分配。记录最后一次收到字节的时间，keepalive 靠它判断对方还活着。
 - 帧上限：每条连接单独设置，可动态调整：认证前收紧，握手后用协商值。超过对方上限的帧在本地直接报 frame_too_large，不会发出去。
 
 控制面（docs/configuration.md、docs/operations.md）
 
-- 配置：严格 JSON，未知字段报错，有问题就拒绝启动。非 dev 模式强制要求两侧 TLS、客户端认证和有限的连接数。-check-config 会实际加载证书。
+- 配置：YAML 或 JSON，未知字段报错，有问题就拒绝启动。非 dev 模式强制要求两侧 TLS、客户端认证和有限的连接数。-check-config 会实际加载证书。
 - 热更新（SIGHUP）：客户端 token、策略、目标凭据（token_file）、日志级别、证书。证书另外每 60 秒自动检查一次。
 - Admin 接口：/healthz、/readyz、/metrics（Prometheus 格式，无第三方依赖），pprof 可选。
 - 关机流程：/readyz 先返回 503 → 等 shutdown_delay → 发 GOAWAY → 等 grace → 强制关闭，总时长有上限。

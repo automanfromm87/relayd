@@ -257,6 +257,12 @@ func (r *Registry) GaugeFunc(name, help string, f func() float64) {
 	r.add(&gaugeFunc{desc: desc{name: name, help: help, typ: "gauge"}, f: f})
 }
 
+// CounterFunc registers an unlabeled counter read at scrape time from a
+// source that only grows, such as the process's CPU time.
+func (r *Registry) CounterFunc(name, help string, f func() float64) {
+	r.add(&gaugeFunc{desc: desc{name: name, help: help, typ: "counter"}, f: f})
+}
+
 func (g *gaugeFunc) write(w io.Writer) error {
 	if err := g.header(w); err != nil {
 		return err
