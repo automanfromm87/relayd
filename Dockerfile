@@ -5,7 +5,7 @@
 #
 # Production: pin both base images by digest (FROM image@sha256:...)
 # and build with --build-arg VERSION=<git describe>.
-FROM golang:1.27.3-alpine AS build
+FROM golang:1.27.4-alpine AS build
 ARG VERSION=dev
 WORKDIR /src
 COPY go.mod ./

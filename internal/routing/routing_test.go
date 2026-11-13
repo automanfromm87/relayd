@@ -156,8 +156,13 @@ func TestBuckets(t *testing.T) {
 	now := time.Now()
 	clock := func() time.Time { return now }
 	b := NewBuckets(1, 2, clock)
-	if !b.Allow("k") || !b.Allow("k") || b.Allow("k") {
-		t.Fatal("burst of 2, then limited")
+	for i := range 2 {
+		if !b.Allow("k") {
+			t.Fatalf("token %d of a burst of 2 refused", i+1)
+		}
+	}
+	if b.Allow("k") {
+		t.Fatal("a third token past a burst of 2")
 	}
 	now = now.Add(2 * time.Second)
 	if !b.Allow("k") || !b.Allow("other") {

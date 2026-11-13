@@ -11,7 +11,7 @@ increment.
 **Status:**
 - Wire protocol v2 is implemented over TCP, with TLS (mTLS) terminated on
   both legs, as a single instance.
-- Go 1.27.3, with zero third-party dependencies.
+- Go 1.27.4, with zero third-party dependencies.
 - Applications integrate in one of two ways:
   - through the Go SDK `relayd/sdk`, for clients and targets alike
     ([docs/sdk.md](docs/sdk.md)). A target can register itself: it

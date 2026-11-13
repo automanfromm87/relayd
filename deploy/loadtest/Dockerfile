@@ -2,7 +2,7 @@
 # The load test image (docs/load-tests.md): relayd, built as the
 # production image (Dockerfile) builds it, and the load generator. For
 # tests only; nothing secret is baked in.
-FROM golang:1.27.3-alpine AS build
+FROM golang:1.27.4-alpine AS build
 WORKDIR /src
 COPY go.mod ./
 COPY internal/ ./internal/

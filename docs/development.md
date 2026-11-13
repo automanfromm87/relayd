@@ -35,7 +35,9 @@ docs/                    design documents
 
 ## Toolchain
 
-- Go 1.27.3. The module has **no third-party dependencies**, and that is
+- Go 1.27.4: earlier 1.27 releases have a net/http vulnerability
+  (GO-2026-6859) that `make vuln` reports. The module has **no
+  third-party dependencies**, and that is
   a deliberate constraint: every line that runs in the relay is reviewed
   in this repository.
 - OpenSSL 3 or later for local certificates. The LibreSSL shipped with
